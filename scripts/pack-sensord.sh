@@ -14,12 +14,6 @@ PY
 codesign --force --sign - --pagesize 4096 --identifier org.unixnu.fuxi.logdump --entitlements $W/ent.plist $W/bin/fuxi-logdump
 cp $P/kernel.macho.gpuaddon backup/round$R/gpuaddon.before-sensord; cp $P/kernel.macho.trustcache backup/round$R/trustcache.before-sensord
 H=$(codesign -dvvv $W/bin/fuxi-logdump 2>&1 | sed -n 's/^CDHash=//p'); echo "cdhash $H"
-H=$H R=$R P=$P python3 - <<'PY'
-import os,struct,subprocess,sys
-E=os.environ; P=E['P']; B=f"backup/round{E['R']}/"
-subprocess.run([sys.executable,'UniXNU/scripts/addon-add-dir.py',B+'gpuaddon.before-sensord',P+'/kernel.macho.gpuaddon','wifi-bin','work/sensord/bin'],check=True)
-tc=open(B+'trustcache.before-sensord','rb').read(); o6=struct.unpack_from('<I',tc,4+6*4)[0]; assert struct.unpack_from('<I',tc,0)[0]==7 and struct.unpack_from('<I',tc,o6)[0]==2
-cnt=struct.unpack_from('<I',tc,o6+20)[0]; raw=tc[o6+24:o6+24+cnt*24]; assert len(tc)==o6+24+cnt*24
-h={raw[i:i+20]:raw[i:i+24] for i in range(0,len(raw),24)}; hb=bytes.fromhex(E['H']); h[hb]=hb+bytes([2,0,0,0])
-open(P+'/kernel.macho.trustcache','wb').write(tc[:o6+20]+struct.pack('<I',len(h))+b''.join(h[k] for k in sorted(h))); print('mod6',cnt,'->',len(h))
-PY
+python3 UniXNU/scripts/addon-add-dir.py backup/round$R/gpuaddon.before-sensord $P/kernel.macho.gpuaddon wifi-bin work/sensord/bin
+# trustcache is now a module bundle (count + offsets): append a version-2 module with the CDHash
+python3 UniXNU/scripts/trust-append-module.py backup/round$R/trustcache.before-sensord $P/kernel.macho.trustcache "$H"

@@ -151,6 +151,7 @@ def main():
             str(DEVICE / 'package/fuxi-logdump.m'),
             *[str(DEVICE / 'package' / name) for name in ('fuxi-sensord.m', 'SensorsCompass.c', 'SensorsFixed.c')
               if (DEVICE / 'package' / name).is_file()],
+            '-o', str(logdump_bin),
         ], check=True)
         logdump_bin.chmod(0o755)
         logdump_ent = out / 'logdump-entitlements.plist'

@@ -57,6 +57,26 @@ jobs:
           print('payload.py patched: stage kept')
           PY
           ln -sfn ../../../UniXNU-fuxi/os-profiles/$OS UniXNU/profiles/os/$OS
+      - name: fuxi 8+256 dram window
+        working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27/uefi-fuxi
+        run: |
+          set -eux
+          f=Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/MemoryMapLib.c
+          python3 - "$f" <<'PY'
+          import re, sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          text = path.read_text()
+          new, n = re.subn(r'(\{"DRAM bank 1",\s*0x8C0000000,\s*)0x200200000',
+                           r'\g<1>0x13FFFF000', text)
+          if n == 0:
+              if '0x13FFFF000' in text:
+                  print('DRAM bank 1 already 0x13FFFF000')
+                  raise SystemExit(0)
+              raise SystemExit('DRAM bank 1 pattern not found: upstream MemoryMapLib.c changed, inspect manually')
+          path.write_text(new)
+          print(f'DRAM bank 1 0x200200000 -> 0x13FFFF000 ({n} site)')
+          PY
       - name: secrets and env
         env:
           SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}

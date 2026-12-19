@@ -1,4 +1,4 @@
-﻿name: kerfand-full
+name: kerfand-full
 
 on:
   workflow_dispatch:
@@ -68,14 +68,14 @@ jobs:
           path = Path(sys.argv[1])
           text = path.read_text()
           new, n = re.subn(r'(\{"DRAM bank 1",\s*0x8C0000000,\s*)0x200200000',
-                           r'\g<1>0x13FFFF000', text)
+                           r'\g<1>0x13FE00000', text)
           if n == 0:
-              if '0x13FFFF000' in text:
-                  print('DRAM bank 1 already 0x13FFFF000')
+              if '0x13FE00000' in text:
+                  print('DRAM bank 1 already 0x13FE00000')
                   raise SystemExit(0)
               raise SystemExit('DRAM bank 1 pattern not found: upstream MemoryMapLib.c changed, inspect manually')
           path.write_text(new)
-          print(f'DRAM bank 1 0x200200000 -> 0x13FFFF000 ({n} site)')
+          print(f'DRAM bank 1 0x200200000 -> 0x13FE00000 ({n} site)')
           PY
       - name: secrets and env
         env:

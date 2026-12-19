@@ -1,0 +1,46 @@
+﻿name: kerfand-build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      OS: ios-27.0.1-24A446-v57ap
+      W: /Users/kerfand/UniXNU-Fuxi-iOS27
+    steps:
+      - name: tools
+        run: |
+          set -eux
+          brew install python@3.12 git cmake ninja unifdef llvm lld mtools dtc openssl@3 meson bison glslang shaderc spirv-tools pkgconf rustup blacktop/tap/ipsw
+          for p in "$HOME/.cargo/bin" /opt/homebrew/opt/llvm/bin /opt/homebrew/opt/lld/bin /opt/homebrew/opt/bison/bin /opt/homebrew/opt/python@3.12/bin; do echo "$p" >> "$GITHUB_PATH"; done
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup default 1.98.0
+          python3 --version
+      - name: workspace and patches
+        run: |
+          set -eux
+          sudo mkdir -p /Users/kerfand
+          sudo chown "$USER" /Users/kerfand
+          mkdir -p "$W/work"
+          cd "$W"
+          git clone https://github.com/Kerfand/UniXNU.git
+          git clone https://github.com/zyilov/UniXNU-fuxi.git UniXNU-fuxi
+          git clone --recurse-submodules https://github.com/Mrioosts/uefi-fuxi.git uefi-fuxi
+          cd uefi-fuxi && git submodule update --init --recursive || true
+          cd "$W"
+          UniXNU-fuxi/scripts/apply-upstream-patches.sh
+          ln -sfn ../../../UniXNU-fuxi/os-profiles/$OS UniXNU/profiles/os/$OS
+      - name: defconfig fetch check
+        run: |
+          set -eux
+          cd "$W/UniXNU"
+          ./unixnu defconfig fuxi_defconfig -D ../UniXNU-fuxi
+          ./unixnu fetch -D ../UniXNU-fuxi
+          ../UniXNU-fuxi/scripts/package.sh --os $OS --check --no-deps

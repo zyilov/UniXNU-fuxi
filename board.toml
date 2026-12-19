@@ -102,7 +102,9 @@ SHIP_MODE = "FALSE"
 
 [payload]
 volume = "FUXIESP"
-size_mib = 192
+# boot_a/boot_b partitions are 192 MiB; boot.img adds 3.01 MiB (header+shim+FD) on top of the
+# payload volume, so 192 MiB overflowed flashing (Volume Full). 185 MiB matches the working fuxi layout.
+size_mib = 185
 loader = "firmware"
 title = "UniXNU"
 panic_screen = true

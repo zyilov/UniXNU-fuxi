@@ -126,6 +126,19 @@ jobs:
             -Z build-std-features=panic_immediate_abort --target-dir "$W/work/nm-target-fox" -p native-metal-v2-ffi
           ls -la "$W/work/nm-target-fox/arm64e-apple-ios/release/" | head -20
           cd "$W"
+          # pack-fox.sh copies the bundle Info.plist from work/nm-ios/out/NativeAdrenoMetal.bundle; take it from the gpuaddon built above
+          mkdir -p work/nm-ios/out/NativeAdrenoMetal.bundle
+          python3 - ../work/gpuaddon.bin work/nm-ios/out/NativeAdrenoMetal.bundle/Info.plist <<'PY'
+          import sys, importlib.util
+          spec = importlib.util.spec_from_file_location('a', 'UniXNU/scripts/addon-add-dir.py')
+          a = importlib.util.module_from_spec(spec); spec.loader.exec_module(a)
+          for name, mode, body in a.read(sys.argv[1]):
+              name = name if isinstance(name, str) else name.decode()
+              if name.endswith('NativeAdrenoMetal.bundle/Info.plist'):
+                  open(sys.argv[2], 'wb').write(body); print('Info.plist', len(body)); break
+          else:
+              raise SystemExit('Info.plist not found in gpuaddon.bin')
+          PY
           python3 work/nm-ios/build-fox.py
           zsh work/nm-ios/pack-fox.sh 1000
           python3 UniXNU-fuxi/scripts/repack-bootimg-v4-payload.py \

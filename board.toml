@@ -183,8 +183,7 @@ kernel_args = [
   "dpu-scanout=2",
   "gpu-dcvs=1",
   "gpu-addon=1",
-  # "usb=1",
-  "qcom-usb-debug=1",
+  "usb=1",
   # "qcom-usb-ctl=1",
   "fuxi-touch=4",
   "offline-hid-input=1",
@@ -229,10 +228,11 @@ packed_data_ramdisk = true
 persistent_data = true
 
 [userdata]
-# Local change (256 GB fuxi, no "unixnu" partition): root image and persistent Data go to Android's userdata
-# partition (fastboot partition-size:userdata 0x3804BBB000, 4096-byte LBAs); first_lba from the 512 GB layout, only
-# the capacity is checked by the userdata step.
-first_lba = 3110976
+# Dual-boot 256 GB fuxi: the root image and persistent Data live in the dedicated "unixnu" GPT partition
+# (sda33 = LBA 25150208..61850618, 4096-byte LBAs, 140 GiB) so Android's userdata stays untouched. The
+# ShengUfs fuxi root patch defaults gRootPartitionName to "unixnu" (the 1000-byte command line has no room
+# for vermeer-root-partition). Only the capacity is checked by the userdata step.
+first_lba = 25150208
 last_lba = 61850618
 lba_bytes = 4096
 

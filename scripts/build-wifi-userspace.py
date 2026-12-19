@@ -146,9 +146,11 @@ def main():
             '-target', 'arm64e-apple-ios27.0',
             '-isysroot', sdk,
             '-O2', '-g0', '-fobjc-arc',
-            '-framework', 'Foundation',
+            '-I', str(DEVICE / 'package'),
+            '-framework', 'Foundation', '-framework', 'IOKit',
             str(DEVICE / 'package/fuxi-logdump.m'),
-            '-o', str(logdump_bin),
+            *[str(DEVICE / 'package' / name) for name in ('fuxi-sensord.m', 'SensorsCompass.c', 'SensorsFixed.c')
+              if (DEVICE / 'package' / name).is_file()],
         ], check=True)
         logdump_bin.chmod(0o755)
         logdump_ent = out / 'logdump-entitlements.plist'

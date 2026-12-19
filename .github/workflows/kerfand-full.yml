@@ -45,6 +45,17 @@ jobs:
           echo "CI: pinned at f4fda813 for patches/darwinboot/01-entry-poc-clean.patch" >> UniXNU/drivers/DarwinBoot/README.md
           git -C UniXNU/drivers/DarwinBoot log -1 --oneline
           git -C UniXNU/drivers/DarwinBoot status --porcelain
+          # unixnu's payload builder deletes payload/stage at the end, but the post-package addon
+          # steps (native metal / audio / sensord) and the boot repack edit that stage dir. Keep it.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('UniXNU/scripts/unixnu/payload.py')
+          t = p.read_text()
+          old = "    shutil.rmtree(stage)\n    log(f'payload: {image}"
+          assert old in t, 'payload.py rmtree(stage) site not found'
+          p.write_text(t.replace(old, "    # CI: keep payload/stage for post-package addon + repack\n    log(f'payload: {image}", 1))
+          print('payload.py patched: stage kept')
+          PY
           ln -sfn ../../../UniXNU-fuxi/os-profiles/$OS UniXNU/profiles/os/$OS
       - name: secrets and env
         env:
@@ -180,6 +191,22 @@ jobs:
           H=$(codesign -dvvv ShengAudio.driver 2>&1 | sed -n 's/^CDHash=//p' || true)
           cd "$W"
           echo "audio cdhash=$H"
+          [ -n "$H" ] || { echo "no audio cdhash"; exit 1; }
+          H=$H P="$P" python3 - <<'PY'
+          import os, struct
+          P = os.environ["P"] + "/kernel.macho.trustcache"
+          tc = open("backup/round1000/trustcache.pre-audio", "rb").read()
+          o6 = struct.unpack_from("<I", tc, 4 + 6 * 4)[0]
+          assert struct.unpack_from("<I", tc, 0)[0] == 7 and struct.unpack_from("<I", tc, o6)[0] == 2
+          cnt = struct.unpack_from("<I", tc, o6 + 20)[0]
+          raw = tc[o6 + 24:o6 + 24 + cnt * 24]
+          assert len(tc) == o6 + 24 + cnt * 24
+          h = {raw[k:k + 20]: raw[k:k + 24] for k in range(0, len(raw), 24)}
+          hb = bytes.fromhex(os.environ["H"])
+          h[hb] = hb + bytes([2, 0, 0, 0])
+          open(P, "wb").write(tc[:o6 + 20] + struct.pack("<I", len(h)) + b"".join(h[k] for k in sorted(h)))
+          print("audio mod6", cnt, "->", len(h))
+          PY
       - name: sensord
         continue-on-error: true
         working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27
@@ -208,22 +235,48 @@ jobs:
           image=$(ls ../UniXNU/out/fuxi/*/*/userdata/userdata-root.img)
           python3 scripts/make-sparse-root-image.py "$image" "${image%.img}-sparse.img"
           rm -f "$image"
-      - name: upload artifacts
+      - name: verify boot-final
+        working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27
+        run: |
+          set -eux
+          [ -f work/boot-nm.img ] || { echo "boot-nm.img missing: native metal addon did not repack"; exit 1; }
+          ls -la work/*.img UniXNU/out/fuxi/$OS/fuxi/payload/stage/EFI/UniXNU/Payloads/
+          python3 - <<'PY'
+          import struct
+          img = open('work/boot-final.img', 'rb').read()
+          assert img[:8] == b'ANDROID!', 'not android boot image'
+          ks = struct.unpack_from('<I', img, 8)[0]
+          k = img[4096:4096 + ks]
+          print('boot-final size', len(img), 'kernel_size', ks)
+          for s in (b'NativeAdrenoMetalNM.bundle', b'wifi-bin', b'ShengAudio.driver', b'kernel.macho.trustcache'):
+              print(s.decode(), 'at', k.find(s))
+          PY
+          sha256sum work/boot-final.img work/boot-nm.img work/boot-base.img
+      - name: upload boot artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kerfand-full-out
+          name: kerfand-boot-out
           retention-days: 3
           if-no-files-found: warn
           path: |
-            /Users/kerfand/UniXNU-Fuxi-iOS27/work/*.img
-            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/kernel/kernel.macho
+            /Users/kerfand/UniXNU-Fuxi-iOS27/work/boot-final.img
+            /Users/kerfand/UniXNU-Fuxi-iOS27/work/boot-base.img
+            /Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-unixnu-out/bundle-receipt.json
             /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/kernel/kernel.json
-            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/payload/payload.img
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/payload/payload.json
             /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/payload/stage/EFI/UniXNU/unixnu.toml
-            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/userdata/userdata-root-sparse.img
-            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/userdata/userdata-root.json
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/boot/boot.json
             /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/gpuaddon.json
             /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/package.manifest.json
+      - name: upload root image
+        uses: actions/upload-artifact@v4
+        with:
+          name: kerfand-root-out
+          retention-days: 3
+          if-no-files-found: warn
+          path: |
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/userdata/userdata-root-sparse.img
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/userdata/userdata-root.json
       - name: failure logs
         if: failure()
         uses: actions/upload-artifact@v4

@@ -114,12 +114,13 @@ jobs:
           set -eux
           mkdir -p work/ref work/nm-host
           if [ ! -d work/ref/foxnm ]; then
-            git clone https://github.com/FoXLinne/NativeMetal.git work/ref/foxnm
-            git -C work/ref/foxnm checkout 3ecd503b7ec309c5a8fe9100212345f0791092fe
-            git -C work/ref/foxnm apply --whitespace=nowarn "$W/UniXNU-fuxi/upstream-patches/NativeMetal.patch"
+            git clone --branch fuxi-ios27 https://github.com/Kerfand/NativeMetal.git work/ref/foxnm
+            git -C work/ref/foxnm checkout 447d5a29
           fi
-          cp -R UniXNU-fuxi/scripts/nativemetal work/nm-ios
-          cp -R UniXNU-fuxi/scripts/nativemetal/host/. work/nm-host/
+          git -C work/ref/foxnm log -1 --oneline
+          rm -rf work/nm-ios
+          cp -R work/ref/foxnm/ports/fuxi-ios27 work/nm-ios
+          cp -R work/ref/foxnm/ports/fuxi-ios27/host/. work/nm-host/
           cd work/ref/foxnm
           cargo +nightly build --release --target arm64e-apple-ios -Z build-std=std,panic_abort \
             -Z build-std-features=panic_immediate_abort --target-dir "$W/work/nm-target-fox" -p native-metal-v2-ffi
@@ -202,4 +203,5 @@ jobs:
           path: |
             /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/**/logs/*.log
             /Users/kerfand/UniXNU-Fuxi-iOS27/work/**/*.log
+            /Users/kerfand/UniXNU-Fuxi-iOS27/work/nm-ios/out-fox/*.log
             /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/build/sheng-source-storage/*

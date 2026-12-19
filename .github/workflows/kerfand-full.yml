@@ -152,23 +152,9 @@ jobs:
             addons/NativeAdrenoMetalNM.bundle work/nm-unixnu-out/NativeAdrenoMetal.bundle
           H=$(python3 -c "import json;print(json.load(open('work/nm-unixnu-out/bundle-receipt.json'))['cdhash'])")
           echo "nm cdhash=$H"
-          H=$H python3 - <<'PY'
-          import struct, os
-          P = "UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/payload/stage/EFI/UniXNU/Payloads/kernel.macho.trustcache"
-          tc = open("backup/round1000/trustcache.pre-nm", "rb").read()
-          assert struct.unpack_from("<I", tc, 0)[0] == 7
-          o6 = struct.unpack_from("<I", tc, 4 + 6 * 4)[0]
-          assert struct.unpack_from("<I", tc, o6)[0] == 2
-          uuid = tc[o6 + 4:o6 + 20]
-          cnt = struct.unpack_from("<I", tc, o6 + 20)[0]
-          raw = tc[o6 + 24:o6 + 24 + cnt * 24]
-          assert len(tc) == o6 + 24 + cnt * 24
-          h = {raw[k:k + 20]: raw[k:k + 24] for k in range(0, len(raw), 24)}
-          hb = bytes.fromhex(os.environ["H"])
-          h[hb] = hb + bytes([2, 0, 0, 0])
-          open(P, "wb").write(tc[:o6] + struct.pack("<I", 2) + uuid + struct.pack("<I", len(h)) + b"".join(h[k] for k in sorted(h)))
-          print("mod6", cnt, "->", len(h))
-          PY
+          # New trustcache layout is a module bundle (count + offsets), so append a version-2
+          # module with the addon CDHash via the upstream helper instead of patching module 6.
+          python3 UniXNU/scripts/trust-append-module.py backup/round1000/trustcache.pre-nm "$P/kernel.macho.trustcache" "$H"
           cd "$W"
           python3 UniXNU-fuxi/scripts/repack-bootimg-v4-payload.py \
             --boot work/boot-base.img --stage "$STAGE" --output work/boot-nm.img
@@ -192,21 +178,7 @@ jobs:
           cd "$W"
           echo "audio cdhash=$H"
           [ -n "$H" ] || { echo "no audio cdhash"; exit 1; }
-          H=$H P="$P" python3 - <<'PY'
-          import os, struct
-          P = os.environ["P"] + "/kernel.macho.trustcache"
-          tc = open("backup/round1000/trustcache.pre-audio", "rb").read()
-          o6 = struct.unpack_from("<I", tc, 4 + 6 * 4)[0]
-          assert struct.unpack_from("<I", tc, 0)[0] == 7 and struct.unpack_from("<I", tc, o6)[0] == 2
-          cnt = struct.unpack_from("<I", tc, o6 + 20)[0]
-          raw = tc[o6 + 24:o6 + 24 + cnt * 24]
-          assert len(tc) == o6 + 24 + cnt * 24
-          h = {raw[k:k + 20]: raw[k:k + 24] for k in range(0, len(raw), 24)}
-          hb = bytes.fromhex(os.environ["H"])
-          h[hb] = hb + bytes([2, 0, 0, 0])
-          open(P, "wb").write(tc[:o6 + 20] + struct.pack("<I", len(h)) + b"".join(h[k] for k in sorted(h)))
-          print("audio mod6", cnt, "->", len(h))
-          PY
+          python3 UniXNU/scripts/trust-append-module.py backup/round1000/trustcache.pre-audio "$P/kernel.macho.trustcache" "$H"
       - name: sensord
         continue-on-error: true
         working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27

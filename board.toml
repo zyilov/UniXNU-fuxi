@@ -225,7 +225,10 @@ confirm_args = ["data-reset=1", "data-reset=2"]
 [payload.adt]
 # Supply the board's identity seed through --unique-chip-id.
 unique_chip_id = "required"
-owned_memory_size = 0x200000000
+# 8+256 fuxi: high DRAM bank is 0x8c0000000..0x9fffff000 (5 GiB), not the 9 GiB
+# bank of the 12 GB variant. Window 0x8c0004000..0x9ffe04000, 2 MiB below DRAM top
+# (same value the working ZMZMB r61h build used; Kerfand's 0x200000000 hits 0xa00000000).
+owned_memory_size = 0x13FE00000
 packed_data_ramdisk = true
 persistent_data = true
 

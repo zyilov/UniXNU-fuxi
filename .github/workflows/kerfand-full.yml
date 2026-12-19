@@ -38,6 +38,13 @@ jobs:
           cd uefi-fuxi && git submodule update --init --recursive || true
           cd "$W"
           UniXNU-fuxi/scripts/apply-upstream-patches.sh
+          # Keep DarwinBoot at the f4fda813 pinned by apply-upstream-patches.sh: unixnu release's
+          # update_submodules() would otherwise reset it to the stale gitlink 59fcf5d4, and
+          # patches/darwinboot/01-entry-poc-clean.patch only applies to f4fda813. A modified tracked
+          # file makes update_submodules() skip this submodule ("has local changes, not updated").
+          echo "CI: pinned at f4fda813 for patches/darwinboot/01-entry-poc-clean.patch" >> UniXNU/drivers/DarwinBoot/README.md
+          git -C UniXNU/drivers/DarwinBoot log -1 --oneline
+          git -C UniXNU/drivers/DarwinBoot status --porcelain
           ln -sfn ../../../UniXNU-fuxi/os-profiles/$OS UniXNU/profiles/os/$OS
       - name: secrets and env
         env:
@@ -112,38 +119,49 @@ jobs:
         working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27
         run: |
           set -eux
-          mkdir -p work/ref work/nm-host
-          if [ ! -d work/ref/foxnm ]; then
-            git clone --branch fuxi-ios27 https://github.com/Kerfand/NativeMetal.git work/ref/foxnm
-            git -C work/ref/foxnm checkout 447d5a29
+          source ./env.sh
+          mkdir -p work/ref
+          if [ ! -d work/ref/nm-unixnu ]; then
+            git clone https://github.com/UniXNU/NativeMetal.git work/ref/nm-unixnu
           fi
-          git -C work/ref/foxnm log -1 --oneline
-          rm -rf work/nm-ios
-          cp -R work/ref/foxnm/ports/fuxi-ios27 work/nm-ios
-          cp -R work/ref/foxnm/ports/fuxi-ios27/host/. work/nm-host/
-          cd work/ref/foxnm
-          cargo +nightly build --release --target arm64e-apple-ios -Z build-std=std,panic_abort \
-            -Z build-std-features=panic_immediate_abort --target-dir "$W/work/nm-target-fox" -p native-metal-v2-ffi
-          ls -la "$W/work/nm-target-fox/arm64e-apple-ios/release/" | head -20
-          cd "$W"
-          # pack-fox.sh copies the bundle Info.plist from work/nm-ios/out/NativeAdrenoMetal.bundle; take it from the gpuaddon built above
-          mkdir -p work/nm-ios/out/NativeAdrenoMetal.bundle
-          python3 - ../work/gpuaddon.bin work/nm-ios/out/NativeAdrenoMetal.bundle/Info.plist <<'PY'
-          import sys, importlib.util
-          spec = importlib.util.spec_from_file_location('a', 'UniXNU/scripts/addon-add-dir.py')
-          a = importlib.util.module_from_spec(spec); spec.loader.exec_module(a)
-          for name, mode, body in a.read(sys.argv[1]):
-              name = name if isinstance(name, str) else name.decode()
-              if name.endswith('NativeAdrenoMetal.bundle/Info.plist'):
-                  open(sys.argv[2], 'wb').write(body); print('Info.plist', len(body)); break
-          else:
-              raise SystemExit('Info.plist not found in gpuaddon.bin')
+          git -C work/ref/nm-unixnu fetch origin || true
+          git -C work/ref/nm-unixnu checkout 677cdbbbf86035ee912ffb716b95d8339c5664fe
+          git -C work/ref/nm-unixnu log -1 --oneline
+          cp UniXNU-fuxi/ci/build-native-metal-plugin.py UniXNU/scripts/build-native-metal-plugin.py
+          python3 UniXNU/scripts/build-native-metal-plugin.py --target ios27 --source work/ref/nm-unixnu \
+            --out work/nm-unixnu-out/NativeAdrenoMetal.bundle --mesa-arm64e UniXNU/build/mesa-tu-ios27 \
+            --mesa-src UniXNU/.cache/mesa-work --work UniXNU/build/native-metal-v2-work-ios27 --no-seed-cache
+          cat work/nm-unixnu-out/bundle-receipt.json
+          STAGE="UniXNU/out/fuxi/$OS/fuxi/payload/stage"
+          P="$STAGE/EFI/UniXNU/Payloads"
+          mkdir -p backup/round1000
+          cp "$P/kernel.macho.gpuaddon" backup/round1000/gpuaddon.pre-nm
+          cp "$P/kernel.macho.trustcache" backup/round1000/trustcache.pre-nm
+          python3 UniXNU/scripts/addon-add-dir.py backup/round1000/gpuaddon.pre-nm "$P/kernel.macho.gpuaddon" \
+            addons/NativeAdrenoMetalNM.bundle work/nm-unixnu-out/NativeAdrenoMetal.bundle
+          H=$(python3 -c "import json;print(json.load(open('work/nm-unixnu-out/bundle-receipt.json'))['cdhash'])")
+          echo "nm cdhash=$H"
+          H=$H python3 - <<'PY'
+          import struct, os
+          P = "UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/payload/stage/EFI/UniXNU/Payloads/kernel.macho.trustcache"
+          tc = open("backup/round1000/trustcache.pre-nm", "rb").read()
+          assert struct.unpack_from("<I", tc, 0)[0] == 7
+          o6 = struct.unpack_from("<I", tc, 4 + 6 * 4)[0]
+          assert struct.unpack_from("<I", tc, o6)[0] == 2
+          uuid = tc[o6 + 4:o6 + 20]
+          cnt = struct.unpack_from("<I", tc, o6 + 20)[0]
+          raw = tc[o6 + 24:o6 + 24 + cnt * 24]
+          assert len(tc) == o6 + 24 + cnt * 24
+          h = {raw[k:k + 20]: raw[k:k + 24] for k in range(0, len(raw), 24)}
+          hb = bytes.fromhex(os.environ["H"])
+          h[hb] = hb + bytes([2, 0, 0, 0])
+          open(P, "wb").write(tc[:o6] + struct.pack("<I", 2) + uuid + struct.pack("<I", len(h)) + b"".join(h[k] for k in sorted(h)))
+          print("mod6", cnt, "->", len(h))
           PY
-          python3 work/nm-ios/build-fox.py
-          zsh work/nm-ios/pack-fox.sh 1000
+          cd "$W"
           python3 UniXNU-fuxi/scripts/repack-bootimg-v4-payload.py \
-            --boot work/boot-base.img --stage "UniXNU/out/fuxi/$OS/fuxi/payload/stage" \
-            --output work/boot-nm.img
+            --boot work/boot-base.img --stage "$STAGE" --output work/boot-nm.img
+
       - name: audio hal addon
         continue-on-error: true
         working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27

@@ -217,6 +217,7 @@ jobs:
           import struct
           img = open('work/boot-final.img', 'rb').read()
           assert img[:8] == b'ANDROID!', 'not android boot image'
+          assert len(img) <= 201326592, f'boot-final {len(img)} bytes exceeds the 192 MiB boot partition (flash would fail Volume Full)'
           ks = struct.unpack_from('<I', img, 8)[0]
           k = img[4096:4096 + ks]
           print('boot-final size', len(img), 'kernel_size', ks)

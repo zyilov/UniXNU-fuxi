@@ -1,0 +1,205 @@
+﻿name: kerfand-full
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      OS: ios-27.0.1-24A446-v57ap
+      W: /Users/kerfand/UniXNU-Fuxi-iOS27
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+    steps:
+      - name: tools
+        run: |
+          set -eux
+          brew install python@3.12 git cmake ninja unifdef llvm lld mtools dtc openssl@3 meson bison glslang shaderc spirv-tools pkgconf rustup blacktop/tap/ipsw
+          for p in "$HOME/.cargo/bin" /opt/homebrew/opt/llvm/bin /opt/homebrew/opt/lld/bin /opt/homebrew/opt/bison/bin /opt/homebrew/opt/python@3.12/bin; do echo "$p" >> "$GITHUB_PATH"; done
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup default 1.98.0
+          rustup toolchain install nightly --profile minimal --component rust-src || true
+          python3 --version
+      - name: workspace and patches
+        run: |
+          set -eux
+          sudo mkdir -p /Users/kerfand
+          sudo chown "$USER" /Users/kerfand
+          mkdir -p "$W/work"
+          cd "$W"
+          git clone https://github.com/Kerfand/UniXNU.git
+          git clone https://github.com/zyilov/UniXNU-fuxi.git UniXNU-fuxi
+          git clone --recurse-submodules https://github.com/Mrioosts/uefi-fuxi.git uefi-fuxi
+          cd uefi-fuxi && git submodule update --init --recursive || true
+          cd "$W"
+          UniXNU-fuxi/scripts/apply-upstream-patches.sh
+          ln -sfn ../../../UniXNU-fuxi/os-profiles/$OS UniXNU/profiles/os/$OS
+      - name: secrets and env
+        env:
+          SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          ZAP_B64: ${{ secrets.FUXI_A740_ZAP_MBN_B64 }}
+        run: |
+          set -eux
+          python3 - <<'PY'
+          import base64, hashlib, os
+          from pathlib import Path
+          raw = os.environ['ZAP_B64'].strip()
+          blob = base64.b64decode(raw)
+          assert len(blob) == 12088 and hashlib.sha256(blob).hexdigest() == '4d6dc27cd353e5833e18c7566e0d7f8d91e2357eb99dac1ff4915d7a581ed587', 'zap mismatch'
+          dest = Path(os.environ['RUNNER_TEMP']) / 'fuxi-gpu/a740_zap.mbn'
+          dest.parent.mkdir(parents=True, exist_ok=True)
+          dest.write_bytes(blob)
+          seed = os.environ['SEED'].strip()
+          assert 8 <= len(seed) <= 16 and all(c in '0123456789abcdefABCDEF' for c in seed), 'bad seed'
+          Path('/Users/kerfand/UniXNU-Fuxi-iOS27/env.sh').write_text(
+            'export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"\n'
+            f'export UNIXNU_UNIQUE_CHIP_ID={seed}\n'
+            f'export FUXI_A740_ZAP_MBN={dest}\n'
+            'export OS=ios-27.0.1-24A446-v57ap\n'
+            'export CMAKE_POLICY_VERSION_MINIMUM=3.5\n')
+          print('env.sh written')
+          PY
+      - name: defconfig fetch check
+        run: |
+          set -eux
+          cd "$W/UniXNU"
+          ./unixnu defconfig fuxi_defconfig -D ../UniXNU-fuxi
+          ./unixnu fetch -D ../UniXNU-fuxi
+          ../UniXNU-fuxi/scripts/package.sh --os $OS --check --no-deps
+      - name: fetch trust bundle
+        working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU-fuxi
+        run: |
+          set -eux
+          static=$(python3 ../UniXNU/unixnu ipsw fetch --os $OS -D . StaticTrustCache | tail -n 1)
+          systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os $OS -D . "Cryptex1,SystemTrustCache" | tail -n 1)
+          python3 ../UniXNU/scripts/bundle-ipsw-trust.py ../work/apple-trust.bundle "$static" "$systemos"
+      - name: gpu addon
+        working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU-fuxi
+        run: |
+          set -eux
+          python3 scripts/build-fuxi-gpu-addon.py --unixnu ../UniXNU --apple-trust ../work/apple-trust.bundle \
+            --output-addon ../work/gpuaddon.bin --output-trust ../work/owner-trust.bundle --target ios27 --wifi
+      - name: root policies
+        working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU-fuxi
+        run: |
+          set -eux
+          python3 scripts/prepare-fuxi-root-policies.py --os $OS --build-tables --keep-dmg
+      - name: data seed
+        working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU-fuxi
+        run: |
+          set -eux
+          python3 scripts/prepare-fuxi-data-seed.py --os $OS --gib 119 --reuse --skip-setup \
+            --output ../work/fuxi-data.dbr --update-defconfig configs/fuxi_defconfig
+      - name: package
+        working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU-fuxi
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          FUXI_A740_ZAP_MBN: ${{ runner.temp }}/fuxi-gpu/a740_zap.mbn
+        run: |
+          set -eux
+          scripts/package.sh --os $OS --uefi ../uefi-fuxi --edk2 ../uefi-fuxi/Mu_Basecore \
+            --owner-trust-cache ../work/owner-trust.bundle --gpu-addon ../work/gpuaddon.bin \
+            --data-ramdisk ../work/fuxi-data.dbr
+          ls -la ../UniXNU/out/fuxi/$OS/fuxi/boot/ ../UniXNU/out/fuxi/$OS/fuxi/payload/ | head -50
+          cp ../UniXNU/out/fuxi/$OS/fuxi/boot/boot.img ../work/boot-base.img
+      - name: native metal addon
+        continue-on-error: true
+        working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27
+        run: |
+          set -eux
+          mkdir -p work/ref work/nm-host
+          if [ ! -d work/ref/foxnm ]; then
+            git clone https://github.com/FoXLinne/NativeMetal.git work/ref/foxnm
+            git -C work/ref/foxnm checkout 3ecd503b7ec309c5a8fe9100212345f0791092fe
+            git -C work/ref/foxnm apply --whitespace=nowarn "$W/UniXNU-fuxi/upstream-patches/NativeMetal.patch"
+          fi
+          cp -R UniXNU-fuxi/scripts/nativemetal work/nm-ios
+          cp -R UniXNU-fuxi/scripts/nativemetal/host/. work/nm-host/
+          cd work/ref/foxnm
+          cargo +nightly build --release --target arm64e-apple-ios -Z build-std=std,panic_abort \
+            -Z build-std-features=panic_immediate_abort --target-dir "$W/work/nm-target-fox" -p native-metal-v2-ffi
+          ls -la "$W/work/nm-target-fox/arm64e-apple-ios/release/" | head -20
+          cd "$W"
+          python3 work/nm-ios/build-fox.py
+          zsh work/nm-ios/pack-fox.sh 1000
+          python3 UniXNU-fuxi/scripts/repack-bootimg-v4-payload.py \
+            --boot work/boot-base.img --stage "UniXNU/out/fuxi/$OS/fuxi/payload/stage" \
+            --output work/boot-nm.img
+      - name: audio hal addon
+        continue-on-error: true
+        working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27
+        run: |
+          set -eux
+          source ./env.sh
+          python3 UniXNU-fuxi/scripts/build-audio-hal.py work/r199-audio-hal ios27
+          STAGE=UniXNU/out/fuxi/$OS/fuxi/payload/stage
+          P=$STAGE/EFI/UniXNU/Payloads
+          mkdir -p backup/round1000
+          cp "$P/kernel.macho.gpuaddon" backup/round1000/gpuaddon.pre-audio
+          cp "$P/kernel.macho.trustcache" backup/round1000/trustcache.pre-audio
+          python3 UniXNU/scripts/addon-add-dir.py backup/round1000/gpuaddon.pre-audio "$P/kernel.macho.gpuaddon" \
+            audio/ShengAudio.driver work/r199-audio-hal/ShengAudio.driver
+          cd work/r199-audio-hal
+          H=$(codesign -dvvv ShengAudio.driver 2>&1 | sed -n 's/^CDHash=//p' || true)
+          cd "$W"
+          echo "audio cdhash=$H"
+      - name: sensord
+        continue-on-error: true
+        working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27
+        run: |
+          set -eux
+          mkdir -p backup/round1000
+          zsh UniXNU-fuxi/scripts/pack-sensord.sh 1000
+      - name: repack final
+        working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27
+        run: |
+          set -eux
+          BASE=work/boot-base.img
+          [ -f work/boot-nm.img ] && BASE=work/boot-nm.img
+          STAGE="UniXNU/out/fuxi/$OS/fuxi/payload/stage"
+          python3 UniXNU-fuxi/scripts/repack-bootimg-v4-payload.py --boot "$BASE" --stage "$STAGE" --output work/boot-final.img || cp "$BASE" work/boot-final.img
+          ls -la work/*.img
+      - name: root image
+        continue-on-error: true
+        working-directory: /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU-fuxi
+        run: |
+          set -eux
+          R=../UniXNU/out/fuxi/$OS/fuxi/fuxi-root
+          python3 ../UniXNU/unixnu build userdata -D . --os $OS \
+            --object OS.vroot=$R/OS.vroot --object SystemOS.vroot=$R/SystemOS.vroot
+          rm -f ../UniXNU/out/ipsw/*/*.dmg ../UniXNU/out/ipsw/*/*.dmg.aea || true
+          image=$(ls ../UniXNU/out/fuxi/*/*/userdata/userdata-root.img)
+          python3 scripts/make-sparse-root-image.py "$image" "${image%.img}-sparse.img"
+          rm -f "$image"
+      - name: upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kerfand-full-out
+          retention-days: 3
+          if-no-files-found: warn
+          path: |
+            /Users/kerfand/UniXNU-Fuxi-iOS27/work/*.img
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/kernel/kernel.macho
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/kernel/kernel.json
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/payload/payload.img
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/payload/stage/EFI/UniXNU/unixnu.toml
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/userdata/userdata-root-sparse.img
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/userdata/userdata-root.json
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/gpuaddon.json
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/package.manifest.json
+      - name: failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kerfand-full-logs
+          retention-days: 3
+          if-no-files-found: ignore
+          path: |
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/**/logs/*.log
+            /Users/kerfand/UniXNU-Fuxi-iOS27/work/**/*.log
+            /Users/kerfand/UniXNU-Fuxi-iOS27/UniXNU/out/fuxi/*/*/build/sheng-source-storage/*

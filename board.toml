@@ -188,7 +188,6 @@ kernel_args = [
   # "usb=1" disabled for bring-up diagnostics: kernel printf goes to the QcomXnuUsbDebug
   # CDC-ACM serial (VID 1209 PID 316d) and the SXNU1 control channel is on.
   "qcom-usb-debug=1",
-  "qcom-usb-ctl=1",
   "fuxi-touch=4",
   "offline-hid-input=1",
   "offline-hid-home=1",

@@ -67,11 +67,32 @@ static int append_job_state(const char **cursor, int disabled) {
 
 static int append_job(const char **cursor) { return append_job_state(cursor, 1); }
 
+// Read the on-disk disabled.plist and report whether it already carries this boot's policy.
+static int policy_on_disk_matches(proc_t p, uint64_t scratch) {
+ static char ondisk[sizeof(policy) + 1];
+ const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+ size_t len = strlen(policy);
+ if (!len || len >= sizeof(ondisk)) return 0;
+ if (copyout(path, scratch, strlen(path) + 1)) return 0;
+ struct open_args ro = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+ int32_t fd = -1, closed = 0;
+ if (open(p, &ro, &fd)) return 0;
+ user_ssize_t got = 0;
+ struct read_args rd = {.fd = fd, .cbuf = scratch + 0x300, .nbyte = len + 1};
+ int e = read(p, &rd, &got);
+ struct close_args cl = {.fd = fd};
+ sys_close(p, &cl, &closed);
+ if (e || got != (user_ssize_t)len) return 0;
+ if (copyin(scratch + 0x300, ondisk, len)) return 0;
+ return memcmp(ondisk, policy, len) == 0;
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  fuxi_hwdt_start();
  proc_t p = process;
  int enabled = 0, error = 0, fd = -1;
  int32_t result = 0;
+ const char *step = "boot-args";
  PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
  if (!PE_parse_boot_argn("disable-jobs", jobs, sizeof(jobs))) jobs[0] = 0;
  jobs[sizeof(jobs) - 1] = 0;
@@ -113,56 +134,77 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  strlcat(policy, policy_tail, sizeof(policy));
  const char *directory = "/private/var/db/com.apple.xpc.launchd";
  const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+ step = "copyout-dir";
  if ((error = copyout(directory, scratch, strlen(directory) + 1))) goto done;
  struct mkdir_args md = {.path = scratch, .mode = 0755};
+ step = "mkdir";
  error = mkdir(p, &md, &result);
  if (error && error != EEXIST) goto done;
+ step = "copyout-path";
  if ((error = copyout(path, scratch, strlen(path) + 1))) goto done;
  struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+ step = "open";
  if ((error = open(p, &op, &result))) goto done;
  fd = result;
  for (size_t sent = 0, total = strlen(policy); sent < total;) {
   size_t piece = total - sent < 0x1f0 ? total - sent : 0x1f0;
+  step = "copyout-policy";
   if ((error = copyout(policy + sent, scratch + 0x200, piece))) goto done;
   struct write_args wr = {.fd = fd, .cbuf = scratch + 0x200, .nbyte = piece};
   user_ssize_t written = 0;
+  step = "write";
   if ((error = write(p, &wr, &written))) goto done;
-  if (written != (user_ssize_t)piece) { error = EIO; goto done; }
+  if (written != (user_ssize_t)piece) { error = EIO; step = "write-short"; goto done; }
   sent += piece;
  }
+ step = "fchown";
  struct fchown_args owner = {.fd = fd, .uid = 0, .gid = 0};
  if ((error = fchown(p, &owner, &result))) goto done;
+ step = "fchmod";
  struct fchmod_args mode = {.fd = fd, .mode = 0644};
  if ((error = fchmod(p, &mode, &result))) goto done;
+ step = "fsync";
  struct fsync_args sync = {.fd = fd};
  if ((error = fsync(p, &sync, &result))) goto done;
+ step = "fstat64";
  struct fstat64_args sa = {.fd = fd, .ub = scratch + 0x800};
  struct stat64 st = {0};
  if ((error = sys_fstat64(p, &sa, &result)) || (error = copyin(sa.ub, &st, sizeof(st)))) goto done;
+ step = "verify-stat";
  if (st.st_uid != 0 || st.st_gid != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 0777) != 0644 || st.st_size != (off_t)(strlen(policy)))
   error = EINVAL;
 done:
  if (fd >= 0) {
   struct close_args cl = {.fd = fd};
   int e = sys_close(p, &cl, &result);
-  if (!error) error = e;
+  if (!error) { error = e; if (e) step = "close"; }
+ }
+ // The policy file from an earlier boot may already carry these exact bytes: accept it
+ // instead of failing the whole policy on a rewrite error (e.g. EBUSY on this volume state).
+ if (error && policy_on_disk_matches(p, scratch)) {
+  printf("fuxi launch policy: step '%s' failed %d, on-disk disabled.plist already matches\n", step, error);
+  error = 0;
  }
  if (!error) {
   const char *marker = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
+  step = "marker-copyout";
   error = copyout(marker, scratch, strlen(marker) + 1);
   if (!error) {
    struct open_args mark = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
+   step = "marker-open";
    error = open(p, &mark, &result);
    if (!error) {
     struct close_args cl = {.fd = result};
     error = sys_close(p, &cl, &result);
+    if (error) step = "marker-close";
    } else if (error == EEXIST) {
     error = 0;
    }
   }
  }
  sheng_watchdog_policy_status = error;
- printf("fuxi launch policy: %d (disable-watchdogd=%d lite=%d)\n", error, enabled, lite);
+ if (error) printf("fuxi launch policy: %d at step '%s' (disable-watchdogd=%d lite=%d)\n", error, step, enabled, lite);
+ else printf("fuxi launch policy: 0 (disable-watchdogd=%d lite=%d)\n", enabled, lite);
  return error;
 }
 

@@ -188,6 +188,7 @@ kernel_args = [
   # "usb=1": Apple USB device mode - the phone enumerates as an Apple device to the PC
   # (AppleUSBXDCI via QcomDwc3). QcomXnuUsbDebug serial is off in this build.
   "usb=1",
+  "usb-panic=1",
   "fuxi-touch=4",
   "offline-hid-input=1",
   "offline-hid-home=1",

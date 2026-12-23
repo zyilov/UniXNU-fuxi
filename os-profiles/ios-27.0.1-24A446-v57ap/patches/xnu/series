@@ -4,3 +4,9 @@ arch:../../../patches/xnu-12377/zzz-boot-progress.patch
 arch:../../../patches/xnu-12377/darwin26-syscalls.patch
 arch:../../../patches/xnu-12377/darwin26-kpi.patch
 arch:../../../patches/xnu-12377/darwin26-shared-region.patch
+# 8+256 outside memory: DarwinBoot fills darwinboot-memory-outside / darwinboot-memory-outside-kept
+# from board.toml [payload.adt], XNU adopts the free runs outside the handoff window as VM memory.
+# Taken from UniXNU profiles/os/macos-27.3-26C5035r/patches/xnu-12377 (applied after prepare-xnu-source).
+device:patches/xnu-12377/window-memory-excluded-ranges.patch
+device:patches/xnu-12377/platform-error-name-address.patch
+device:patches/xnu-12377/window-outside-memory-adoption.patch

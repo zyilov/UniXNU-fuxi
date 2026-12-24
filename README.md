@@ -4,6 +4,8 @@
 
 小米 13（`fuxi`，SM8550 / 骁龙 8 Gen 2）的 [UniXNU](https://unixnu.com/zh/) 设备仓库（格式 2）：板级 DTS、外设、组件选择、分区和打包。在手机上运行 iPhone 17（`iPhone18,3` / `V57AP`）的 iOS 27.0.1（`24A446`，arm64e）。
 
+> **2026-12 个人移植线（8+256GB 双系统，slot a = Android / slot b = iOS）**：归档的工作流、镜像清单、私有材料备份和从零重建步骤见 [adbtmp/README.md](adbtmp/README.md)。
+
 | 相关仓库 | 内容 |
 | --- | --- |
 | [Kerfand/UniXNU](https://github.com/Kerfand/UniXNU) | 构建工具和共享组件，本地改动见 [upstream-patches/](upstream-patches/) |

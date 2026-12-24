@@ -1,0 +1,617 @@
+name: package-r85-mrio-appleid-8g-outside-memory
+
+# Standard UniXNU packaging workflow (docs/porting/packaging.md).
+# The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
+# baked into the images, so the run's artifacts belong to one device alone: download
+# them, then delete the run. Run it in a fork of this repository.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile of the images"
+        type: choice
+        options: ["ios-27.0.1-24A446-v57ap"]
+        default: "ios-27.0.1-24A446-v57ap"
+      root_image:
+        description: "Also build the sparse unixnu partition root image (requires [userdata] bounds in board.toml)"
+        type: boolean
+        default: false
+      root_image_only:
+        description: "Fast path: skip XNU/UEFI build and only build userdata-root-sparse.img against pinned policies"
+        type: boolean
+        default: false
+      usb_debug:
+        description: "Use USB CDC-ACM serial debug log (qcom-usb-debug=1) instead of native Apple USB Device mode (usb=1)"
+        type: boolean
+        default: false
+      absinthe_relay:
+        description: "Optional legacy LAN Absinthe relay host[:port] fallback (on-device NAC via fuxi-sapd + AOSKit_x86_64 is enabled by default)"
+        type: string
+        default: ""
+      fp_engines_url:
+        description: "Optional URL to Apple Music arm64-v8a archive containing libCoreFP.so & libstoreapi.so (overrides FUXI_FP_ENGINES_URL secret)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: zyilov/UniXNU-fuxi
+          ref: 9717b407e75364bfce15680cf3d98bb3b58d58ce
+          path: UniXNU-fuxi
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: zyilov/UniXNU
+          ref: bcb5d24b3b83e7d86a6e6a4cdd66747079ea0905
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: Mrioosts/uefi-fuxi
+          path: uefi-fuxi
+          submodules: recursive
+      - name: fuxi 8+256 dram window
+        working-directory: uefi-fuxi
+        run: |
+          f=Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/MemoryMapLib.c
+          python3 - "$f" <<'PY'
+          import re, sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          text = path.read_text()
+          # 上游按 12 GB 机型把 DRAM bank 1 写成 0x200200000，在这台 8+256 上越过
+          # System RAM 末尾。改成正好铺到末尾的 0x13FFFF000。
+          new, n = re.subn(r'(\{"DRAM bank 1",\s*0x8C0000000,\s*)0x200200000',
+                           r'\g<1>0x13FFFF000', text)
+          if n == 0 and '0x13FFFF000' not in text:
+              raise SystemExit('DRAM bank 1 pattern not found: upstream MemoryMapLib.c changed, inspect manually')
+          text = new if n else text
+          # 8+256 还有一条 922 MiB 的低位高区 bank（0x880000000+0x39D00000，位于 DarwinBoot
+          # 5 GiB 窗口之外）：作为 Conventional 内存暴露给 DarwinBoot，由其经
+          # darwinboot-memory-outside 交给 XNU 采纳为 VM 内存。
+          if 'DRAM bank 1 low' not in text:
+              insert = ('  // 8+256 fuxi: 922 MiB high-DRAM run outside the 5 GiB window, adopted by XNU\n'
+                        '  {"DRAM bank 1 low",                0x880000000, 0x39D00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},\n')
+              text, k = re.subn(r'(?m)^(\s*\{"DRAM bank 1",\s*0x8C0000000,\s*0x13FFFF000)', insert + r'\1', text)
+              if k != 1:
+                  raise SystemExit(f'DRAM bank 1 low insert failed (k={k})')
+          path.write_text(text)
+          print('DRAM bank 1 -> 0x13FFFF000, DRAM bank 1 low 0x880000000+0x39D00000 added')
+          PY
+          grep -n 'DRAM bank 1' "$f"
+      - name: fuxi 8+256 outside memory board check (board.toml)
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+          board = tomllib.loads(pathlib.Path('board.toml').read_text())
+          adt = board['payload']['adt']
+          payload = board['payload']
+          ud = board['userdata']
+          print('owned_memory_size =', hex(adt['owned_memory_size']))
+          print('owned_memory_outside_ranges =', adt.get('owned_memory_outside_ranges'))
+          print('owned_memory_outside_reserved =', adt.get('owned_memory_outside_reserved'))
+          print('dram_size =', payload.get('dram_size'))
+          print('userdata =', ud['first_lba'], ud['last_lba'])
+          assert adt['owned_memory_size'] == 0x13FE00000
+          assert 'owned_memory_excluded_ranges' not in adt
+          assert adt.get('owned_memory_outside_ranges') == 64
+          assert adt.get('owned_memory_outside_reserved') == ['0x880000000:0x4000']
+          assert payload.get('dram_size') == '0x180000000'
+          assert ud['first_lba'] == 40879099 and ud['last_lba'] == 61850618
+          PY
+          grep -n 'owned_memory\|first_lba\|last_lba\|dram_size' board.toml
+      - name: tools
+        run: |
+          if [ "${{ inputs.root_image_only }}" = "true" ]; then
+            brew install blacktop/tap/ipsw
+            for t in aea hdiutil ipsw; do
+              command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
+            done
+          else
+            brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup openssl@3 blacktop/tap/ipsw
+            {
+              echo "$HOME/.cargo/bin"
+              echo "/opt/homebrew/opt/llvm/bin"
+              echo "/opt/homebrew/opt/lld/bin"
+              echo "/opt/homebrew/opt/bison/bin"
+            } >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
+            rustup toolchain install 1.98.0 --profile minimal --component rust-src
+            ok=1
+            for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                     mformat mcopy ipsw openssl glslangValidator bison cargo; do
+              command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+            done
+            for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-as; do
+              [ -f "/opt/homebrew/opt/llvm/bin/$t" ] || [ -f "/opt/homebrew/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
+            done
+            [ -f /opt/homebrew/opt/openssl@3/include/openssl/evp.h ] || { echo "missing openssl@3 headers"; ok=0; }
+            [ "$ok" = 1 ]
+          fi
+      - name: platform seed
+        if: ${{ !inputs.root_image_only }}
+        env:
+          seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8,16}$ ]]; then
+            echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device in hex.' >&2
+            exit 1
+          fi
+      - name: fuxi gpu zap firmware
+        if: ${{ !inputs.root_image_only }}
+        env:
+          ZAP_B64: ${{ secrets.FUXI_A740_ZAP_MBN_B64 }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, os
+          from pathlib import Path
+          raw_b64 = os.environ.get('ZAP_B64', '').strip()
+          if not raw_b64:
+              raise SystemExit('Set repository secret FUXI_A740_ZAP_MBN_B64 to the base64-encoded Xiaomi 13 a740_zap.mbn.')
+          blob = base64.b64decode(raw_b64)
+          expected_bytes = 12088
+          expected_sha = '4d6dc27cd353e5833e18c7566e0d7f8d91e2357eb99dac1ff4915d7a581ed587'
+          actual_sha = hashlib.sha256(blob).hexdigest()
+          if len(blob) != expected_bytes or actual_sha != expected_sha:
+              raise SystemExit(f'FUXI_A740_ZAP_MBN_B64 mismatch: got {len(blob)} bytes sha256={actual_sha}, want {expected_bytes} bytes sha256={expected_sha}')
+          dest = Path(os.environ['RUNNER_TEMP']) / 'fuxi-gpu/a740_zap.mbn'
+          dest.parent.mkdir(parents=True, exist_ok=True)
+          dest.write_bytes(blob)
+          print(f'Verified fuxi a740_zap.mbn ({len(blob)} bytes, sha256={actual_sha[:16]}...)')
+          PY
+      - name: fetch and trust bundle
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 ../UniXNU/unixnu fetch -D . --os "${{ inputs.os }}" > "$RUNNER_TEMP/fetch.txt" 2>&1 \
+            || { tail -40 "$RUNNER_TEMP/fetch.txt"; exit 1; }
+          if [ "${{ inputs.root_image_only }}" != "true" ]; then
+            static=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . StaticTrustCache | tail -n 1)
+            systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . "Cryptex1,SystemTrustCache" | tail -n 1)
+            python3 ../UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/apple-trust.bundle" "$static" "$systemos"
+          fi
+      - name: restore rust metal bridge cache
+        id: bridge-cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache/restore@v4
+        with:
+          path: UniXNU/build/adreno-metal-bridge/ios27
+          key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/bridge/patches/*.patch', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU-fuxi/patches/metal2vulkan-*.patch') }}
+      - name: pin ath12k freebsd sources
+        # Ath12kWifi tools/fetch-sources.py clones the branch named by source-lock.json "ref" and
+        # then requires its head to equal the locked commit. releng/15.1 moves, so the check fails
+        # as soon as upstream commits. Pre-seed deps/freebsd at the locked commit before
+        # build-wifi-userspace.py / build-ath12k-wifi.py run fetch-sources.sh.
+        if: ${{ !inputs.root_image_only }}
+        env:
+          FREEBSD_LOCKED: 95719d8a895bf8170851e9844d9b4092b1d2b6fe
+        run: |
+          deps=UniXNU/out/feeds/Ath12kWifi-eb060acf/deps/freebsd
+          if [ -d "$deps/.git" ] && [ "$(git -C "$deps" rev-parse HEAD)" = "$FREEBSD_LOCKED" ]; then
+            echo "freebsd already at $FREEBSD_LOCKED"
+            exit 0
+          fi
+          rm -rf "$deps"
+          git init -q "$deps"
+          git -C "$deps" remote add origin https://github.com/freebsd/freebsd-src.git
+          git -C "$deps" fetch --depth 1 --filter=blob:none origin "$FREEBSD_LOCKED"
+          git -C "$deps" checkout -q FETCH_HEAD
+          git -C "$deps" sparse-checkout init --no-cone
+          test "$(git -C "$deps" rev-parse HEAD)" = "$FREEBSD_LOCKED"
+          echo "freebsd pinned at $FREEBSD_LOCKED"
+      - name: restore wcn7850 firmware cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/firmware/wcn7850
+          key: fuxi-wcn7850-fw-${{ hashFiles('UniXNU-fuxi/firmware/wcn7850/manifest.json') }}
+      - name: restore bluetooth firmware cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/firmware/qca
+          key: fuxi-qca-bt-fw-${{ hashFiles('UniXNU-fuxi/firmware/bluetooth/manifest.json') }}
+      - name: restore appsync signer cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU/.cache/appsync-signer
+          key: appsync-signer-ios27-${{ hashFiles('UniXNU/scripts/appsync/signer.py', 'UniXNU/scripts/appsync/signer-sources.json', 'UniXNU/scripts/appsync/ldid-library.cpp', 'UniXNU/scripts/appsync/ldid-adhoc.patch') }}
+      - name: restore os assets cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
+          key: fuxi-os-assets-${{ inputs.os }}-v3
+      - name: restore redwood anisette arm64e cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/redwood-anisette
+          key: fuxi-redwood-anisette-arm64e-v1-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-redwood-anisetted.py', 'UniXNU-fuxi/patches/apple-auth-store-v1-md.patch') }}
+      - name: build fuxi-anisetted (Redwood pure C++20 apple-auth + MbedTLS)
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 scripts/build-fuxi-redwood-anisetted.py \
+            --cache-dir .cache/redwood-anisette \
+            --output "$RUNNER_TEMP/fuxi-anisetted"
+      - name: check FairPlay SAP fp-engines config
+        id: fp-engines-check
+        if: ${{ !inputs.root_image_only }}
+        env:
+          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
+        run: |
+          if [ -n "$FP_ENGINES_URL" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: restore unicorn ios dual-arch cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/unicorn-ios
+          key: fuxi-unicorn-ios-dual-v2-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-sapd.py') }}
+      - name: restore aoskit x86_64 cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/aoskit
+          key: fuxi-aoskit-x86_64-v1-${{ hashFiles('UniXNU-fuxi/scripts/fetch-aoskit.py') }}
+      - name: build fuxi-sapd and stage on-device NAC AOSKit
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 scripts/fetch-aoskit.py \
+            --cache-dir .cache/aoskit \
+            --output "$RUNNER_TEMP/fp-engines"
+          python3 scripts/build-fuxi-sapd.py \
+            --cache-dir .cache/unicorn-ios \
+            --output "$RUNNER_TEMP/fuxi-sapd"
+      - name: stage optional FairPlay SAP libraries
+        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
+        working-directory: UniXNU-fuxi
+        env:
+          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="$RUNNER_TEMP/fp-engines-archive"
+          if [[ "$FP_ENGINES_URL" == https://api.github.com/* ]]; then
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$FP_ENGINES_URL" -o "$archive"
+          elif [[ "$FP_ENGINES_URL" == https://github.com/* ]]; then
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$FP_ENGINES_URL" -o "$archive"
+          else
+            curl -fsSL "$FP_ENGINES_URL" -o "$archive"
+          fi
+          python3 scripts/extract-fp-engines.py "$archive" "$RUNNER_TEMP/fp-engines"
+          rm -f "$archive"
+      - name: r89 restore r61h high-FPS GPU chain (kits + Metal addon)
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          # r89: redo the GPU user-space chain from the r61h high-FPS baseline.
+          # Keep later non-GPU features (FairPlay/App Store, sensors, auto-lock, etc.).
+
+          # 1) Adreno740 kits: restore the r61h default optimization (remove size-only -Oz).
+          kit = pathlib.Path('scripts/build-fuxi-adreno740-kits.py')
+          k = kit.read_text()
+          if "        '-Oz',\n" not in k:
+              raise SystemExit('expected -Oz in build-fuxi-adreno740-kits.py')
+          k = k.replace("        '-Oz',\n", '', 1)
+          kit.write_text(k)
+          assert "'-Oz'" not in k
+          print('r89: adreno740 kits -Oz removed (restored r61h codegen optimization)')
+
+          # 2) GPU addon Metal frontend: restore r61h texture descriptor behavior.
+          # Remove the post-r61h forced MTLTextureUsageRenderTarget injection in
+          # newTextureWithDescriptor and textureOnBuffer, while keeping the XR10 remap.
+          gpu = pathlib.Path('scripts/build-fuxi-gpu-addon.py')
+          s = gpu.read_text()
+          if 'textureOnBuffer' not in s:
+              raise SystemExit('expected textureOnBuffer anchor in gpu addon script')
+          # Replace new_tex_new block with the exact r61h definition.
+          a = s.index('                new_tex_new = (')
+          b = s.index('                if old_tex_new in updated:', a)
+          r61_new_tex_new = """                new_tex_new = (
+                              '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\\n'
+                              ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;\\n'
+                              ' if(fuxiNeedsXr10Remap() && descriptor.format>=552 && descriptor.format<=555)descriptor.format=MTLPixelFormatRGBA16Float;'
+                          )
+          """
+          s = s[:a] + r61_new_tex_new + s[b:]
+          # Remove the entire textureOnBuffer patch block added after r61h.
+          a = s.index('                old_tex_buf = (')
+          b = s.index('                old_rp_col = ', a)
+          s = s[:a] + s[b:]
+          if 'textureOnBuffer' in s:
+              raise SystemExit('textureOnBuffer patch still present')
+          if 'MTLTextureUsageRenderTarget;\n' in s:
+              raise SystemExit('forced RenderTarget injection still present')
+          gpu.write_text(s)
+          print('r89: gpu addon Metal texture path restored to r61h (no forced RenderTarget)')
+
+          # Verify all GPU boot args are still the exact r61h/high-FPS chain.
+          import re
+          bt = pathlib.Path('board.toml').read_text()
+          for arg in ('gpu-power=9', 'gpu-owned-coherent=1', 'gpu-metal=1', 'fb-gpu=1', 'fb-bgra=1',
+                      'dpu=2', 'dpu-scanout=2', 'gpu-dcvs=1', 'gpu-addon=1', 'vsync=60',
+                      'offline-mobile-graphics-load=1', 'offline-legacy-phase=4'):
+              if arg not in bt:
+                  raise SystemExit(f'missing GPU boot arg: {arg}')
+          print('r89: GPU boot args intact (gpu-power=9, gpu-owned-coherent=1, gpu-metal=1, fb-gpu=1, fb-bgra=1, dpu=2, dpu-scanout=2, gpu-dcvs=1, gpu-addon=1, vsync=60)')
+          PY
+      - name: gpu addon and owner trust
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          extra=()
+          if [ "${{ inputs.root_image }}" = "true" ]; then
+            extra+=(--keep-dmg)
+          fi
+          if [ -n "${{ inputs.absinthe_relay }}" ]; then
+            extra+=(--absinthe-relay "${{ inputs.absinthe_relay }}")
+          fi
+          if [ -f "$RUNNER_TEMP/fuxi-anisetted" ]; then
+            extra+=(--anisetted-bin "$RUNNER_TEMP/fuxi-anisetted")
+          fi
+          if [ -f "$RUNNER_TEMP/fuxi-sapd" ] && [ -d "$RUNNER_TEMP/fp-engines" ]; then
+            extra+=(--sapd-bin "$RUNNER_TEMP/fuxi-sapd" --fp-engines-dir "$RUNNER_TEMP/fp-engines")
+          fi
+          assets="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets"
+          python3 scripts/build-fuxi-gpu-addon.py \
+            --unixnu ../UniXNU \
+            --apple-trust "$RUNNER_TEMP/apple-trust.bundle" \
+            --output-addon "$RUNNER_TEMP/gpuaddon.bin" \
+            --output-trust "$RUNNER_TEMP/owner-trust.bundle" \
+            --target ios27 \
+            --wifi \
+            --audio \
+            --bluetooth \
+            --appsync \
+            --appleid \
+            --os "${{ inputs.os }}" \
+            --os-launchd-plist "$assets/os-launchd.plist" \
+            --os-bluetoothd "$assets/bluetoothd" \
+            --os-bt-audio-plugin "$assets/BTAudioHALPlugin.driver" \
+            --os-appsync-root "$assets/appsync" \
+            "${extra[@]}"
+      - name: check rust metal bridge output
+        id: bridge-output
+        if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ -f UniXNU/build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a ] && \
+             [ -f UniXNU/build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a.json ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: save rust metal bridge cache
+        if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true' && steps.bridge-output.outputs.exists == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: UniXNU/build/adreno-metal-bridge/ios27
+          key: ${{ steps.bridge-cache.outputs.cache-primary-key }}
+      - name: root policies
+        working-directory: UniXNU-fuxi
+        run: |
+          extra=()
+          if [ "${{ inputs.root_image }}" = "true" ] || [ "${{ inputs.root_image_only }}" = "true" ]; then
+            extra+=(--build-tables --keep-dmg)
+          fi
+          python3 scripts/prepare-fuxi-root-policies.py \
+            --os "${{ inputs.os }}" \
+            --raw-dir "$RUNNER_TEMP/fuxi-raw" \
+            --update-profile \
+            "${extra[@]}"
+      - name: restore persistent data seed cache
+        id: data-seed-cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache/restore@v4
+        with:
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
+          key: fuxi-data-seed-${{ inputs.os }}-60gib-v1
+      - name: data seed
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          extra=()
+          if [ "${{ inputs.root_image }}" = "true" ]; then
+            extra+=(--keep-dmg)
+          fi
+          data_dir="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root"
+          python3 scripts/prepare-fuxi-data-seed.py \
+            --os "${{ inputs.os }}" \
+            --output "$data_dir/fuxi-data.dbr" \
+            --report "$data_dir/fuxi-data.json" \
+            --gib 60 \
+            --reuse \
+            --skip-setup \
+            --update-defconfig configs/fuxi_defconfig \
+            "${extra[@]}"
+      - name: save persistent data seed cache
+        if: ${{ !inputs.root_image_only && steps.data-seed-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
+          key: ${{ steps.data-seed-cache.outputs.cache-primary-key }}
+      - name: enable usb debug serial mode
+        if: ${{ inputs.usb_debug && !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+          p = pathlib.Path('board.toml')
+          text = p.read_text()
+          old = '  "usb=1",\n'
+          new = '  "qcom-usb-debug=1",\n  "qcom-usb-ctl=1",\n'
+          if old not in text:
+              raise SystemExit('Expected "usb=1" in board.toml kernel_args')
+          updated = text.replace(old, new, 1)
+          p.write_text(updated)
+          board = tomllib.loads(updated)
+          cmdline = ' '.join(board['payload']['kernel_args'])
+          print(f'usb_debug enabled: kernel_args={len(cmdline)}/1000 B')
+          if len(cmdline) >= 1000:
+              raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
+          PY
+      - name: r88 restore vsync=60 + lightweight GPU telemetry
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+          p = pathlib.Path('board.toml')
+          text = p.read_text()
+          old_kt = '  "kt_fixed_zones=120",\n'
+          old_v = '  "vsync=60",\n'
+          if old_kt not in text:
+              raise SystemExit('Expected kt_fixed_zones=120 in board.toml kernel_args')
+          if old_v not in text:
+              raise SystemExit('Expected vsync=60 in board.toml kernel_args')
+          text = text.replace(old_kt, '', 1)
+          text = text.replace(old_v, '  "vsync=60",\n  "stall-diag=0",\n  "gpu-diag=5",\n', 1)
+          p.write_text(text)
+          board = tomllib.loads(text)
+          cmdline = ' '.join(board['payload']['kernel_args'])
+          print(f'r88 kernel_args={len(cmdline)}/1000 B')
+          print(cmdline)
+          if len(cmdline) >= 1000:
+              raise SystemExit(f'kernel_args too long: {len(cmdline)} >= 1000')
+          for arg in ('vsync=60', 'stall-diag=0', 'gpu-diag=5'):
+              assert arg in cmdline, arg
+          assert 'vsync=120' not in cmdline and 'vsync-fixed=1' not in cmdline
+
+          lp = pathlib.Path('package/LegacyDisplayProbe.cpp')
+          s = lp.read_text()
+          anchor = 'static void fuxiStallDiagThread(void *, wait_result_t) {'
+          if anchor not in s:
+              raise SystemExit('fuxiStallDiagThread anchor missing')
+          if 'fuxiGpuDiagThread' in s:
+              raise SystemExit('fuxiGpuDiagThread already present')
+          gpu_fn = """
+          static void fuxiGpuDiagThread(void *, wait_result_t) {
+              unsigned interval = 0;
+              if (!PE_parse_boot_argn("gpu-diag", &interval, sizeof(interval)) || !interval)
+                  thread_terminate(current_thread());
+              if (interval < 2) interval = 2;
+              if (interval > 60) interval = 60;
+              thread_set_thread_name(current_thread(), "fuxi-gpu-diag");
+              IOSleep(15000);
+              unsigned sec = 15;
+              for (;;) {
+                  const volatile uint32_t *d = native_legacy_direct;
+                  char gbuf[224];
+                  snprintf(gbuf, sizeof gbuf,
+                           "[fuxi-snap-gpu t=%us] dcvs L%u chg=%u err=%u busy=%u%% tb=%u wb=%u max=%uus@%uM | latch late=%u max=%uus avg=%uus fb=%u | e1 q=%llu fb=%llu cont=%llu/%lluus irq=%llu to=%llu | gq=%llu/%llu/%llu | flips=%u",
+                           sec,
+                           native_gpu_dcvs[1], native_gpu_dcvs[2], native_gpu_dcvs[3], native_gpu_dcvs[4],
+                           native_gpu_dcvs[13], native_gpu_dcvs[14],
+                           native_gpu_dcvs_windows[4], native_gpu_dcvs_windows[5],
+                           d[3], d[4], d[0] ? d[5] / d[0] : 0u, d[7],
+                           (unsigned long long)native_legacy_e1_stats[1], (unsigned long long)native_legacy_e1_stats[5],
+                           (unsigned long long)native_legacy_e1_stats[6], (unsigned long long)native_legacy_e1_stats[8],
+                           (unsigned long long)native_legacy_e1_stats[12], (unsigned long long)native_legacy_e1_stats[13],
+                           (unsigned long long)native_adreno_fence_wake[0], (unsigned long long)native_adreno_fence_wake[1],
+                           (unsigned long long)native_adreno_fence_wake[2], d[0]);
+                  printf("%s\\n", gbuf);
+                  IOSleep(interval * 1000u);
+                  sec += interval;
+              }
+          }
+
+          """
+          s = s.replace(anchor, gpu_fn + anchor, 1)
+          start_anchor = 'thread_t stallDiag = nullptr;\n                            if (kernel_thread_start(fuxiStallDiagThread, nullptr, &stallDiag) == KERN_SUCCESS)\n                                thread_deallocate(stallDiag);'
+          if start_anchor not in s:
+              raise SystemExit('stallDiag creation anchor missing')
+          start_new = start_anchor + '\n                            unsigned gpuDiagInterval = 0;\n                            PE_parse_boot_argn("gpu-diag", &gpuDiagInterval, sizeof(gpuDiagInterval));\n                            if (gpuDiagInterval) {\n                                thread_t gpuDiag = nullptr;\n                                if (kernel_thread_start(fuxiGpuDiagThread, nullptr, &gpuDiag) == KERN_SUCCESS)\n                                    thread_deallocate(gpuDiag);\n                            }'
+          s = s.replace(start_anchor, start_new, 1)
+          lp.write_text(s)
+          print('patched LegacyDisplayProbe.cpp: fuxiGpuDiagThread + boot arg gpu-diag')
+          PY
+      - name: package
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          FUXI_A740_ZAP_MBN: ${{ runner.temp }}/fuxi-gpu/a740_zap.mbn
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-fuxi \
+            --edk2 ../uefi-fuxi/Mu_Basecore \
+            --owner-trust-cache "$RUNNER_TEMP/owner-trust.bundle" \
+            --gpu-addon "$RUNNER_TEMP/gpuaddon.bin" \
+            --data-ramdisk "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr"
+          cp "$RUNNER_TEMP/gpuaddon.json" "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/gpuaddon.json"
+      - name: root image
+        if: ${{ inputs.root_image || inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          shopt -s nullglob
+          objects=()
+          for table in ../UniXNU/out/fuxi/*/*/fuxi-root/*.vroot; do
+            objects+=(--object "$(basename "$table")=$table")
+          done
+          [ ${#objects[@]} -gt 0 ] || { echo 'no root tables found'; exit 1; }
+          python3 ../UniXNU/unixnu build userdata -D . --os "${{ inputs.os }}" "${objects[@]}"
+          # Free decrypted DMGs before converting raw root image to Android sparse format.
+          rm -f ../UniXNU/out/ipsw/*/*.dmg ../UniXNU/out/ipsw/*/*.dmg.aea
+          image=$(ls ../UniXNU/out/fuxi/*/*/userdata/userdata-root.img)
+          python3 scripts/make-sparse-root-image.py "$image" "${image%.img}-sparse.img"
+          rm -f "$image"
+      - name: root image artifact
+        if: ${{ inputs.root_image || inputs.root_image_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: userdata-${{ inputs.os }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            UniXNU/out/fuxi/*/*/userdata/userdata-root-sparse.img
+            UniXNU/out/fuxi/*/*/userdata/userdata-root.json
+      - name: failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ inputs.os }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            UniXNU/out/**/logs/*.log
+            UniXNU/out/**/build/sheng-source-storage/*
+            UniXNU/out/fuxi/*/*/fuxi-root/root-metadata.json
+            UniXNU/out/fuxi/*/*/fuxi-root/root-profile-snippet.toml
+      - name: images
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-${{ inputs.os }}${{ inputs.usb_debug && '-usb-debug' || '' }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            UniXNU/out/fuxi/*/*/boot/boot.img
+            UniXNU/out/fuxi/*/*/payload/payload.img
+            UniXNU/out/fuxi/*/*/kernel/kernel.macho
+            UniXNU/out/fuxi/*/*/kernel/kernel.json
+            UniXNU/out/fuxi/*/*/kernel/kernel.map.json
+            UniXNU/out/fuxi/*/*/fuxi-root/root-metadata.json
+            UniXNU/out/fuxi/*/*/fuxi-root/root-profile-snippet.toml
+            UniXNU/out/fuxi/*/*/fuxi-root/fuxi-data.dbr
+            UniXNU/out/fuxi/*/*/fuxi-root/fuxi-data.json
+            UniXNU/out/fuxi/*/*/fuxi-root/policies/**
+            UniXNU/out/fuxi/*/*/gpuaddon.json
+            UniXNU/out/fuxi/*/*/package.manifest.json

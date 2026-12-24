@@ -1,0 +1,125 @@
+Node 0, zone    DMA32
+  pages free     0
+        min      0
+        low      0
+        high     0
+        spanned  0
+        present  0
+        managed  0
+        cma      0
+        protection: (0, 0, 0)
+Node 0, zone   Normal
+  per-node stats
+      nr_inactive_anon 337393
+      nr_active_anon 47587
+      nr_inactive_file 454256
+      nr_active_file 65108
+      nr_unevictable 40640
+      nr_slab_reclaimable 37808
+      nr_slab_unreclaimable 135220
+      nr_isolated_anon 0
+      nr_isolated_file 0
+      workingset_nodes 13229
+      workingset_refault_anon 272018
+      workingset_refault_file 564013
+      workingset_activate_anon 109452
+      workingset_activate_file 222917
+      workingset_restore_anon 47034
+      workingset_restore_file 55431
+      workingset_nodereclaim 2944
+      nr_anon_pages 356266
+      nr_mapped    288001
+      nr_file_pages 627203
+      nr_dirty     501
+      nr_writeback 0
+      nr_writeback_temp 0
+      nr_shmem     1958
+      nr_shmem_hugepages 0
+      nr_shmem_pmdmapped 0
+      nr_file_hugepages 0
+      nr_file_pmdmapped 0
+      nr_anon_transparent_hugepages 0
+      nr_vmscan_write 588271
+      nr_vmscan_immediate_reclaim 3479
+      nr_dirtied   217392
+      nr_written   799564
+      nr_kernel_misc_reclaimable 172382
+      nr_foll_pin_acquired 2197
+      nr_foll_pin_released 2197
+      nr_kernel_stack 116512
+      nr_shadow_call_stack 29160
+      nr_page_table_pages 54019
+      nr_swapcached 69641
+  pages free     141010
+        min      2896
+        low      15061
+        high     27226
+        spanned  9961472
+        present  2019487
+        managed  1843303
+        cma      197632
+        protection: (0, 0, 0)
+      nr_free_pages 141010
+      nr_zone_inactive_anon 337393
+      nr_zone_active_anon 47587
+      nr_zone_inactive_file 454256
+      nr_zone_active_file 65108
+      nr_zone_unevictable 40640
+      nr_zone_write_pending 501
+      nr_mlock     40289
+      nr_bounce    0
+      nr_zspages   116944
+      nr_free_cma  0
+  pagesets
+    cpu: 0
+              count: 1751
+              high:  1882
+              batch: 63
+  vm stats threshold: 56
+    cpu: 1
+              count: 663
+              high:  1882
+              batch: 63
+  vm stats threshold: 56
+    cpu: 2
+              count: 630
+              high:  1882
+              batch: 63
+  vm stats threshold: 56
+    cpu: 3
+              count: 880
+              high:  1882
+              batch: 63
+  vm stats threshold: 56
+    cpu: 4
+              count: 242
+              high:  1882
+              batch: 63
+  vm stats threshold: 56
+    cpu: 5
+              count: 922
+              high:  1882
+              batch: 63
+  vm stats threshold: 56
+    cpu: 6
+              count: 1045
+              high:  1882
+              batch: 63
+  vm stats threshold: 56
+    cpu: 7
+              count: 601
+              high:  1882
+              batch: 63
+  vm stats threshold: 56
+  node_unreclaimable:  0
+  start_pfn:           524288
+Node 0, zone  Movable
+  pages free     0
+        min      0
+        low      0
+        high     0
+        spanned  0
+        present  0
+        managed  0
+        cma      0
+        protection: (0, 0, 0)

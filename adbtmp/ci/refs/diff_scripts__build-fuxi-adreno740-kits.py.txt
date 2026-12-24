@@ -1,0 +1,10 @@
+--- r61/scripts__build-fuxi-adreno740-kits.py
++++ r88/scripts__build-fuxi-adreno740-kits.py
+@@ -84,6 +84,7 @@
+         '-DNATIVE_GPU_BUILD_ID=0x' + trace_id + 'ULL',
+         '-I', str(staged),
+         '-I', str(ROOT / 'build/adreno740/include'),
++        '-Oz',
+         '-Wall', '-Wextra', '-Werror',
+         '-Wno-unused-parameter', '-Wno-incompatible-sysroot', '-Wno-c99-designator',
+         '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',

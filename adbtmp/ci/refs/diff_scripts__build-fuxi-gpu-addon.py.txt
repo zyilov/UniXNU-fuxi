@@ -1,0 +1,534 @@
+--- r61/scripts__build-fuxi-gpu-addon.py
++++ r88/scripts__build-fuxi-gpu-addon.py
+@@ -20,7 +20,7 @@
+     dlfcn_inc = '#include <dlfcn.h>'
+     if source.count(dlfcn_inc) != 1:
+         raise SystemExit('Cannot locate <dlfcn.h> include in NativeAdrenoMetalPlugin.mm')
+-    source = source.replace(dlfcn_inc, dlfcn_inc + '\n#include <mach-o/loader.h>', 1)
++    source = source.replace(dlfcn_inc, dlfcn_inc + '\n#include <execinfo.h>\n#include <mach-o/loader.h>\n#include <os/log.h>', 1)
+ 
+     # Dynamic V57AP (iOS 27) fb-bgra=1 helper: locate IOMFBDisplay::framebuffer_pixel_format's
+     # CADeviceIsVirtualized branch inside QuartzCore's __TEXT,__text without hardcoding J820AP
+@@ -498,6 +498,7 @@
+ // diagnostics print "fx..." thread names of the watched processes (BootProcessProbe.c).
+ #include <pthread.h>
+ #include <objc/message.h>
++#include <math.h>
+ static void *fuxiStatusBarReport(void *unused) {
+     (void)unused;
+     for (;;) {
+@@ -515,6 +516,7 @@
+ static int fuxiAodHooks, fuxiAodAsked, fuxiAodWas = -1, fuxiAodEnAsked, fuxiAodEnWas = -1;
+ static int fuxiBlPropHooks, fuxiBlCopyHooks, fuxiBlSliders, fuxiBlCopyFixes, fuxiBlOffs, fuxiBlOns;
+ static double fuxiLastBrightness = 0.5;
++static double fuxiLastSentLevel = -1.0;
+ static BOOL fuxiHasBrightness = NO;
+ static BOOL fuxiDisplayOn = YES;
+ static unsigned fuxiBlService;
+@@ -620,22 +622,82 @@
+     }
+     return result;
+ }
++static double fuxiNitsToSliderLevel(double nits) {
++    if (nits <= 2.0) return 0.0;
++    if (nits >= 500.0) return 1.0;
++    return cbrt((nits - 2.0) / 498.0);
++}
++static double fuxiExtractBrightnessLevel(id keyObj, id val) {
++    if (!val) return -1.0;
++    NSString *key = [keyObj isKindOfClass:[NSString class]] ? (NSString *)keyObj : nil;
++    if ([val isKindOfClass:[NSNumber class]]) {
++        double d = [(NSNumber *)val doubleValue];
++        if (!isfinite(d) || d < 0.0) return -1.0;
++        if (key && [key containsString:@"Nits"]) return fuxiNitsToSliderLevel(d);
++        if (d <= 1.0) return d;
++        if (d <= 2000.0) return fuxiNitsToSliderLevel(d);
++        return -1.0;
++    }
++    if ([val isKindOfClass:[NSDictionary class]]) {
++        NSDictionary *dict = (NSDictionary *)val;
++        id b = dict[@"Brightness"] ?: dict[@"DisplayBrightness"] ?: dict[@"DisplayBrightnessSliderPosition"] ?: dict[@"BrightnessLevel"];
++        if ([b isKindOfClass:[NSNumber class]]) {
++            double d = [(NSNumber *)b doubleValue];
++            if (isfinite(d) && d >= 0.0 && d <= 1.0) return d;
++        }
++        id n = dict[@"NitsPhysical"] ?: dict[@"Nits"] ?: dict[@"DisplayBrightnessNits"] ?: dict[@"SDRBrightness"];
++        if ([n isKindOfClass:[NSNumber class]]) {
++            double d = [(NSNumber *)n doubleValue];
++            if (isfinite(d) && d > 0.0 && d <= 2000.0) return fuxiNitsToSliderLevel(d);
++        }
++    }
++    return -1.0;
++}
++static double fuxiExtractSliderFraction(id keyObj, id val) {
++    if (!val) return -1.0;
++    NSString *key = [keyObj isKindOfClass:[NSString class]] ? (NSString *)keyObj : nil;
++    if (key && [key containsString:@"Nits"]) return -1.0;
++    if ([val isKindOfClass:[NSNumber class]]) {
++        double d = [(NSNumber *)val doubleValue];
++        if (isfinite(d) && d >= 0.0 && d <= 1.0) return d;
++        return -1.0;
++    }
++    if ([val isKindOfClass:[NSDictionary class]]) {
++        NSDictionary *dict = (NSDictionary *)val;
++        id b = dict[@"Brightness"] ?: dict[@"DisplayBrightness"] ?: dict[@"DisplayBrightnessSliderPosition"] ?: dict[@"BrightnessLevel"];
++        if ([b isKindOfClass:[NSNumber class]]) {
++            double d = [(NSNumber *)b doubleValue];
++            if (isfinite(d) && d >= 0.0 && d <= 1.0) return d;
++        }
++    }
++    return -1.0;
++}
++static void fuxiForwardAutoBrightness(const char *tag, id keyObj, id val) {
++    (void)tag;
++    if (!fuxiDisplayOn) return;
++    NSString *key = [keyObj isKindOfClass:[NSString class]] ? (NSString *)keyObj : nil;
++    if (key && [key isEqualToString:@"DisplayBrightnessAuto"]) return;
++    const double level = fuxiExtractSliderFraction(keyObj, val);
++    if (level < 0.002 || level > 1.0) return;
++    if (fuxiLastSentLevel >= 0.0 && fabs(level - fuxiLastSentLevel) < 0.0015) return;
++    fuxiLastBrightness = level;
++    fuxiHasBrightness = YES;
++    fuxiLastSentLevel = level;
++    uint32_t scaled = (uint32_t)(level * 65535.0 + 0.5);
++    if (scaled > 65535u) scaled = 65535u;
++    ++fuxiBlSliders;
++    fuxiSendBacklightU32(@"fuxi-slider", scaled);
++}
+ static void fuxiObserveBrightnessProp(id keyObj, id propObj) {
+     if (![keyObj isKindOfClass:[NSString class]]) return;
+     NSString *key = (NSString *)keyObj;
+     if ([key isEqualToString:@"DisplayBrightness"] || [key isEqualToString:@"DisplayBrightness2"] ||
+         [key isEqualToString:@"DisplayBrightnessTarget"]) {
+-        double level = -1.0;
+-        if ([propObj isKindOfClass:[NSNumber class]]) {
+-            level = [(NSNumber *)propObj doubleValue];
+-        } else if ([propObj isKindOfClass:[NSDictionary class]]) {
+-            NSDictionary *dict = (NSDictionary *)propObj;
+-            id b = dict[@"Brightness"] ?: dict[@"DisplayBrightness"];
+-            if ([b isKindOfClass:[NSNumber class]]) level = [(NSNumber *)b doubleValue];
+-        }
++        double level = fuxiExtractBrightnessLevel(keyObj, propObj);
+         if (level >= 0.0 && level <= 1.0) {
+             fuxiLastBrightness = level;
+             fuxiHasBrightness = YES;
++            fuxiLastSentLevel = level;
+             uint32_t scaled = (uint32_t)(level * 65535.0 + 0.5);
+             if (scaled > 65535u) scaled = 65535u;
+             ++fuxiBlSliders;
+@@ -652,10 +714,23 @@
+         }
+         if (factor >= 0.0) {
+             const BOOL on = factor > 0.001;
++            const BOOL wasOn = fuxiDisplayOn;
+             fuxiDisplayOn = on;
+-            if (on) ++fuxiBlOns; else ++fuxiBlOffs;
+-            fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
+-            fuxiSendBacklightU32(@"fuxi-display-power", on ? 1u : 0u);
++            if (on) {
++                uint32_t dimScaled = factor >= 0.999 ? 65535u : (uint32_t)(factor * 65535.0 + 0.5);
++                if (!wasOn) {
++                    ++fuxiBlOns;
++                    fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
++                    fuxiSendBacklightU32(@"fuxi-display-power", 1u);
++                }
++                if (dimScaled < 65535u || wasOn) {
++                    fuxiSendBacklightU32(@"fuxi-dim-factor", dimScaled);
++                }
++            } else {
++                ++fuxiBlOffs;
++                fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
++                fuxiSendBacklightU32(@"fuxi-display-power", 0u);
++            }
+         }
+     } else if ([key isEqualToString:@"DisplayMode"] || [key isEqualToString:@"DisplayPower"] || [key isEqualToString:@"DisplayState"]) {
+         if ([propObj isKindOfClass:[NSNumber class]]) {
+@@ -716,8 +791,10 @@
+             __block void (*orig)(id, SEL, id, id) = (void (*)(id, SEL, id, id))method_getImplementation(m);
+             method_setImplementation(m, imp_implementationWithBlock(^void(id self, id arg0, id arg1) {
+                 if (fuxiIsBrightnessKey(arg0)) {
++                    fuxiForwardAutoBrightness(clsName, arg0, arg1);
+                     orig(self, sel, arg0, fuxiPatchBrightnessResult(arg0, arg1, "notif"));
+                 } else if (fuxiIsBrightnessKey(arg1)) {
++                    fuxiForwardAutoBrightness(clsName, arg1, arg0);
+                     orig(self, sel, fuxiPatchBrightnessResult(arg1, arg0, "notif"), arg1);
+                 } else {
+                     orig(self, sel, arg0, arg1);
+@@ -728,8 +805,10 @@
+             __block void (*orig)(id, SEL, id, id, id) = (void (*)(id, SEL, id, id, id))method_getImplementation(m);
+             method_setImplementation(m, imp_implementationWithBlock(^void(id self, id arg0, id arg1, id arg2) {
+                 if (fuxiIsBrightnessKey(arg0)) {
++                    fuxiForwardAutoBrightness(clsName, arg0, arg1);
+                     orig(self, sel, arg0, fuxiPatchBrightnessResult(arg0, arg1, "notif3"), arg2);
+                 } else if (fuxiIsBrightnessKey(arg1)) {
++                    fuxiForwardAutoBrightness(clsName, arg1, arg0);
+                     orig(self, sel, fuxiPatchBrightnessResult(arg1, arg0, "notif3"), arg1, arg2);
+                 } else {
+                     orig(self, sel, arg0, arg1, arg2);
+@@ -820,15 +899,107 @@
+         }
+         fuxiHookNotifyMethods(blc, "BLC");
+     }
+-    if (cbd) fuxiHookNotifyMethods(cbd, "CBD");
++    if (cbd) {
++        fuxiHookNotifyMethods(cbd, "CBD");
++        // Disable DisplaySyncBrightnessTransactions so CoreBrightness clocks auto-brightness ramps with
++        // its built-in 60 Hz dispatch timer instead of CBFrameLink (CADisplayLink).
++        SEL ssp = sel_registerName("setProperty:forKey:");
++        Method msp = class_getInstanceMethod(cbd, ssp);
++        if (msp && method_getNumberOfArguments(msp) == 4) {
++            __block BOOL (*orig)(id, SEL, id, id) = (BOOL (*)(id, SEL, id, id))method_getImplementation(msp);
++            method_setImplementation(msp, imp_implementationWithBlock(^BOOL(id self, id prop, id key) {
++                if ([key isKindOfClass:[NSString class]] && [(NSString *)key isEqualToString:@"DisplaySyncBrightnessTransactions"]) {
++                    return orig(self, ssp, @NO, key);
++                }
++                return orig(self, ssp, prop, key);
++            }));
++            ++fuxiBlCopyHooks;
++        }
++        SEL sinit = sel_registerName("initWithBacklight:andContext:");
++        Method minit = class_getInstanceMethod(cbd, sinit);
++        if (minit && method_getNumberOfArguments(minit) == 4) {
++            char a2[16] = "", a3[16] = "";
++            method_getArgumentType(minit, 2, a2, sizeof a2);
++            method_getArgumentType(minit, 3, a3, sizeof a3);
++            if ((a2[0] == 'I' || a2[0] == 'i') && a3[0] == '@') {
++                __block id (*orig)(id, SEL, unsigned int, id) = (id (*)(id, SEL, unsigned int, id))method_getImplementation(minit);
++                method_setImplementation(minit, imp_implementationWithBlock(^id(id self, unsigned int bl, id ctx) {
++                    id ret = orig(self, sinit, bl, ctx);
++                    if (ret) {
++                        BOOL ok = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(ret, ssp, @NO, @"DisplaySyncBrightnessTransactions");
++                        fuxiSendBacklightDiag([NSString stringWithFormat:@"CBD.init disableSync=%d", (int)ok]);
++                    }
++                    return ret;
++                }));
++                ++fuxiBlCopyHooks;
++            }
++        }
++        SEL sstart = sel_registerName("start");
++        Method mstart = class_getInstanceMethod(cbd, sstart);
++        if (mstart && method_getNumberOfArguments(mstart) == 2) {
++            __block void (*orig)(id, SEL) = (void (*)(id, SEL))method_getImplementation(mstart);
++            method_setImplementation(mstart, imp_implementationWithBlock(^void(id self) {
++                BOOL ok = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(self, ssp, @NO, @"DisplaySyncBrightnessTransactions");
++                fuxiSendBacklightDiag([NSString stringWithFormat:@"CBD.start disableSync=%d", (int)ok]);
++                orig(self, sstart);
++            }));
++            ++fuxiBlCopyHooks;
++        }
++    }
+     Class cbdisp = objc_getClass("CBDisplayModule");
+     if (cbdisp) fuxiHookNotifyMethods(cbdisp, "CBDisp");
+     Class cbm = objc_getClass("CBModule");
+     if (cbm) fuxiHookNotifyMethods(cbm, "CBM");
+     if (fuxiBlPropHooks) hooked = YES;
+ }
++static BOOL (*fuxiOriginalAddAls)(id, SEL, void *);
++static BOOL fuxiAddAls(id self, SEL command, void *service) {
++    static CFNumberRef (*registryID)(void *);
++    static Boolean (*conforms)(void *, uint32_t, uint32_t);
++    static CFMutableDictionaryRef (*idMatching)(uint64_t), (*nameMatching)(const char *);
++    static uint32_t (*lookup)(uint32_t, CFDictionaryRef);
++    static int (*entryID)(uint32_t, uint64_t *), (*drop)(uint32_t);
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        registryID = (CFNumberRef (*)(void *))dlsym(RTLD_DEFAULT, "IOHIDServiceClientGetRegistryID");
++        conforms = (Boolean (*)(void *, uint32_t, uint32_t))dlsym(RTLD_DEFAULT, "IOHIDServiceClientConformsTo");
++        idMatching = (CFMutableDictionaryRef (*)(uint64_t))dlsym(RTLD_DEFAULT, "IORegistryEntryIDMatching");
++        nameMatching = (CFMutableDictionaryRef (*)(const char *))dlsym(RTLD_DEFAULT, "IOServiceMatching");
++        lookup = (uint32_t (*)(uint32_t, CFDictionaryRef))dlsym(RTLD_DEFAULT, "IOServiceGetMatchingService");
++        entryID = (int (*)(uint32_t, uint64_t *))dlsym(RTLD_DEFAULT, "IORegistryEntryGetRegistryEntryID");
++        drop = (int (*)(uint32_t))dlsym(RTLD_DEFAULT, "IOObjectRelease");
++    });
++    if (!service || !registryID || !conforms || !idMatching || !nameMatching || !lookup || !entryID || !drop || !conforms(service, 0xff00, 4))
++        return fuxiOriginalAddAls(self, command, service);
++    CFNumberRef *slot = (CFNumberRef *)((uint8_t *)service + 0x10), own = registryID(service);
++    uint64_t value = 0, entry = 0;
++    if (own && *slot == own) CFNumberGetValue(own, kCFNumberSInt64Type, &value);
++    uint32_t real = value ? lookup(0, idMatching(value)) : 0;
++    uint32_t panel = real ? 0 : lookup(0, nameMatching("AppleARMBacklight"));
++    if (panel) entryID(panel, &entry);
++    if (real) drop(real);
++    if (panel) drop(panel);
++    if (!value || !entry) return fuxiOriginalAddAls(self, command, service);
++    CFNumberRef other = CFNumberCreate(NULL, kCFNumberSInt64Type, &entry);
++    *slot = other;
++    const BOOL result = fuxiOriginalAddAls(self, command, service);
++    *slot = own;
++    CFRelease(other);
++    return result;
++}
++static void fuxiHookAls(void) {
++    static BOOL done;
++    if (done) return;
++    Method method = class_getInstanceMethod(objc_getClass("CBABModuleiOS"), sel_registerName("addHIDServiceClient:"));
++    char type[32] = "";
++    if (method) method_getArgumentType(method, 2, type, sizeof(type));
++    if (!method || method_getNumberOfArguments(method) != 3 || type[0] != '^') return;
++    done = YES;
++    fuxiOriginalAddAls = (BOOL (*)(id, SEL, void *))method_setImplementation(method, (IMP)fuxiAddAls);
++}
+ static void fuxiHookAod(void) {
+     fuxiHookBrightnessProps();
++    fuxiHookAls();
+     static BOOL done;
+     if (done || !objc_getClass("CBAODState")) return;
+     done = YES;
+@@ -936,10 +1107,175 @@
+         fuxiCapDisplayCornerRadius("UIWindowScene", "displayCornerRadius");
+     }
+ }
++// One-time migration on persistent Data partitions created by older Data seeds: remove the bring-up
++// SBDisableAutoDim / SBDontDimOrLockOnAC / SBDisableIdleSleep keys once so native iOS Auto-Lock works
++// out of the box without ever overwriting the user's subsequent Settings -> Display -> Auto-Lock choice.
++static void fuxiMigrateAutoLockPrefs(void) {
++    CFStringRef domain = CFSTR("com.apple.springboard");
++    CFPropertyListRef done = CFPreferencesCopyAppValue(CFSTR("FuxiAutoLockMigrated"), domain);
++    if (!done) {
++        CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), NULL, domain);
++        CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), NULL, domain);
++        CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), NULL, domain);
++        CFPreferencesSetAppValue(CFSTR("FuxiAutoLockMigrated"), kCFBooleanTrue, domain);
++        CFPreferencesAppSynchronize(domain);
++    } else {
++        CFRelease(done);
++    }
++    CFPropertyListRef vDim = CFPreferencesCopyAppValue(CFSTR("SBDisableAutoDim"), domain);
++    CFPropertyListRef vAc = CFPreferencesCopyAppValue(CFSTR("SBDontDimOrLockOnAC"), domain);
++    CFPropertyListRef vSlp = CFPreferencesCopyAppValue(CFSTR("SBDisableIdleSleep"), domain);
++    os_log_t log = os_log_create("org.unixnu.fuxi.autolock", "sb");
++    os_log_error(log, "FuxiAutoLock: SB prefs dim=%{public}@ ac=%{public}@ sleep=%{public}@",
++                 (__bridge id)vDim ?: @"(nil)", (__bridge id)vAc ?: @"(nil)", (__bridge id)vSlp ?: @"(nil)");
++    if (vDim) CFRelease(vDim);
++    if (vAc) CFRelease(vAc);
++    if (vSlp) CFRelease(vSlp);
++}
++static char fuxiIdleSigKey;
++static NSString *fuxiIdleConfigSignature(id cfg) {
++    if (!cfg) return @"nil";
++    SEL idSel = @selector(identifier);
++    SEL toSel = sel_registerName("attentionLostTimeouts");
++    SEL mkSel = sel_registerName("eventMask");
++    SEL siSel = sel_registerName("samplingInterval");
++    SEL sdSel = sel_registerName("samplingDelay");
++    id ident = [cfg respondsToSelector:idSel] ? ((id (*)(id, SEL))objc_msgSend)(cfg, idSel) : nil;
++    id timeouts = [cfg respondsToSelector:toSel] ? ((id (*)(id, SEL))objc_msgSend)(cfg, toSel) : nil;
++    unsigned long long mask = [cfg respondsToSelector:mkSel] ? ((unsigned long long (*)(id, SEL))objc_msgSend)(cfg, mkSel) : 0ull;
++    double si = [cfg respondsToSelector:siSel] ? ((double (*)(id, SEL))objc_msgSend)(cfg, siSel) : 0.0;
++    double sd = [cfg respondsToSelector:sdSel] ? ((double (*)(id, SEL))objc_msgSend)(cfg, sdSel) : 0.0;
++    NSMutableArray *sortedTo = [NSMutableArray array];
++    if ([timeouts isKindOfClass:[NSSet class]]) {
++        for (id n in (NSSet *)timeouts) [sortedTo addObject:[NSString stringWithFormat:@"%.3f", [n doubleValue]]];
++    } else if ([timeouts isKindOfClass:[NSArray class]]) {
++        for (id n in (NSArray *)timeouts) [sortedTo addObject:[NSString stringWithFormat:@"%.3f", [n doubleValue]]];
++    } else if (timeouts) {
++        [sortedTo addObject:[timeouts description]];
++    }
++    [sortedTo sortUsingSelector:@selector(compare:)];
++    return [NSString stringWithFormat:@"%@|%@|0x%llx|%.3f|%.3f",
++            ident ?: @"", [sortedTo componentsJoinedByString:@","], mask, si, sd];
++}
++static BOOL fuxiFilterIdleTimerConfig(id client, id cfg, BOOL shouldReset) {
++    if (!cfg || ![cfg respondsToSelector:@selector(identifier)]) return shouldReset;
++    id ident = ((id (*)(id, SEL))objc_msgSend)(cfg, @selector(identifier));
++    if (![ident isKindOfClass:[NSString class]] ||
++        ![(NSString *)ident containsString:@"GlobalBacklightIdleTimer"]) {
++        return shouldReset;
++    }
++    // fuxi has no TrueDepth/Pearl sensor; disable attention detection on the GlobalBacklightIdleTimer
++    // configuration before sending to backboardd so AttentionAwareness uses pure HID inactivity timers.
++    SEL setAttn = sel_registerName("setActivateAttentionDetection:");
++    if ([cfg respondsToSelector:setAttn]) {
++        ((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, setAttn, NO);
++    }
++    NSString *sig = fuxiIdleConfigSignature(cfg);
++    NSString *prev = (NSString *)objc_getAssociatedObject(client, &fuxiIdleSigKey);
++    const BOOL sameConfig = prev && [prev isEqualToString:sig];
++    if (!sameConfig) {
++        objc_setAssociatedObject(client, &fuxiIdleSigKey, sig, OBJC_ASSOCIATION_COPY_NONATOMIC);
++    }
++    static os_log_t sIdleLog = NULL;
++    if (!sIdleLog) sIdleLog = os_log_create("org.unixnu.fuxi.autolock", "sb");
++    if (shouldReset && sameConfig) {
++        // SpringBoard on V57AP re-sends the identical GlobalBacklightIdleTimer config with shouldReset=YES
++        // every ~1.0s, which resets backboardd's attention-lost countdown to 0 before the 20s/30s Auto-Lock
++        // timeouts can ever fire. Real touches and button presses reset AWRemoteClient directly inside
++        // backboardd via Digitizer|Button HID events; genuine timeout/mode changes alter `sig` (or
++        // suspend/resume clears it) and still pass shouldReset=YES untouched.
++        static uint32_t sSuppressed = 0;
++        uint32_t idx = __atomic_fetch_add(&sSuppressed, 1u, __ATOMIC_RELAXED);
++        if (idx < 6u) {
++            void *bt[8] = {};
++            int nbt = backtrace(bt, 8);
++            NSMutableString *frames = [NSMutableString string];
++            for (int i = 1; i < nbt && i < 6; ++i) {
++                Dl_info dli = {};
++                if (dladdr(bt[i], &dli) && dli.dli_sname) {
++                    [frames appendFormat:@"%s%s", i > 1 ? " <- " : "", dli.dli_sname];
++                } else {
++                    [frames appendFormat:@"%s%p", i > 1 ? " <- " : "", bt[i]];
++                }
++            }
++            NSString *msg = [NSString stringWithFormat:@"FuxiAutoLock: suppress redundant reset #%u sig=%@ bt=%@",
++                             idx, sig, frames];
++            os_log_error(sIdleLog, "%{public}@", msg);
++            fuxiSendBacklightDiag(msg);
++        }
++        return NO;
++    }
++    static uint32_t sPassed = 0;
++    uint32_t pIdx = __atomic_fetch_add(&sPassed, 1u, __ATOMIC_RELAXED);
++    if (pIdx < 8u) {
++        NSString *msg = [NSString stringWithFormat:@"FuxiAutoLock: apply #%u reset=%d sig=%@",
++                         pIdx, shouldReset ? 1 : 0, sig];
++        os_log_error(sIdleLog, "%{public}@", msg);
++        fuxiSendBacklightDiag(msg);
++    }
++    return shouldReset;
++}
++static void fuxiHookIdleTimerDiag(void) {
++    static BOOL hooked = NO;
++    if (hooked) return;
++    Class cls = objc_getClass("AWAttentionAwarenessClient");
++    if (!cls) return;
++    SEL selErr = sel_registerName("setConfiguration:shouldReset:error:");
++    Method mErr = class_getInstanceMethod(cls, selErr);
++    if (!mErr || method_getNumberOfArguments(mErr) != 5) return;
++    hooked = YES;
++    static __thread int sInSetCfg = 0;
++    __block BOOL (*origErr)(id, SEL, id, BOOL, NSError **) = (BOOL (*)(id, SEL, id, BOOL, NSError **))method_getImplementation(mErr);
++    method_setImplementation(mErr, imp_implementationWithBlock(^BOOL(id self, id cfg, BOOL shouldReset, NSError **err) {
++        BOOL effectiveReset = shouldReset;
++        if (!sInSetCfg) {
++            sInSetCfg = 1;
++            effectiveReset = fuxiFilterIdleTimerConfig(self, cfg, shouldReset);
++            BOOL ok = origErr(self, selErr, cfg, effectiveReset, err);
++            sInSetCfg = 0;
++            return ok;
++        }
++        return origErr(self, selErr, cfg, effectiveReset, err);
++    }));
++    SEL sel2 = sel_registerName("setConfiguration:shouldReset:");
++    Method m2 = class_getInstanceMethod(cls, sel2);
++    if (m2 && method_getNumberOfArguments(m2) == 4) {
++        __block void (*orig2)(id, SEL, id, BOOL) = (void (*)(id, SEL, id, BOOL))method_getImplementation(m2);
++        method_setImplementation(m2, imp_implementationWithBlock(^void(id self, id cfg, BOOL shouldReset) {
++            BOOL effectiveReset = shouldReset;
++            if (!sInSetCfg) {
++                sInSetCfg = 1;
++                effectiveReset = fuxiFilterIdleTimerConfig(self, cfg, shouldReset);
++                orig2(self, sel2, cfg, effectiveReset);
++                sInSetCfg = 0;
++                return;
++            }
++            orig2(self, sel2, cfg, effectiveReset);
++        }));
++    }
++    const char *clearSels[] = {"suspendWithError:", "resumeWithError:", "invalidateWithError:"};
++    for (unsigned i = 0; i < 3; ++i) {
++        SEL cs = sel_registerName(clearSels[i]);
++        Method cm = class_getInstanceMethod(cls, cs);
++        if (cm && method_getNumberOfArguments(cm) == 3) {
++            __block BOOL (*origC)(id, SEL, NSError **) = (BOOL (*)(id, SEL, NSError **))method_getImplementation(cm);
++            method_setImplementation(cm, imp_implementationWithBlock(^BOOL(id self, NSError **err) {
++                objc_setAssociatedObject(self, &fuxiIdleSigKey, nil, OBJC_ASSOCIATION_ASSIGN);
++                return origC(self, cs, err);
++            }));
++        }
++    }
++}
+ __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
+     fuxiHookMetalLayer();
+     fuxiHookImageIOHdr();
+     fuxiHookDisplayCornerRadius();
++    if (!strcmp(getprogname(), "SpringBoard")) {
++        fuxiMigrateAutoLockPrefs();
++        fuxiHookIdleTimerDiag();
++        for (int i = 1; i <= 10; ++i)
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookIdleTimerDiag(); });
++    }
+     if (!strcmp(getprogname(), "backboardd")) {
+         fuxiHookAod();
+         for (int i = 1; i <= 20; ++i)
+@@ -1063,6 +1399,9 @@
+     parser.add_argument('--appleid', action='store_true', help='Bundle signed libFuxiAppleID.dylib (+ Redwood fuxi-anisetted / optional Absinthe relay config)')
+     parser.add_argument('--absinthe-relay', default='', help='Optional Mac/PC Absinthe relay host[:port] for libFuxiAppleID.dylib')
+     parser.add_argument('--anisetted-bin', type=Path, default=None, help='Prebuilt arm64e fuxi-anisetted binary (Redwood pure C++20 apple-auth)')
++    parser.add_argument('--sapd-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-sapd binary (on-device FairPlay SAP Mescal signer)')
++    parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreFP.so / libstoreapi.so')
++    parser.add_argument('--sensors-pack', type=Path, default=None, help='Optional SSCPACK1 sensor config pack (staged at /private/var/ngpu/sensors/pack.bin)')
+     parser.add_argument('--os', default='ios-27.0.1-24A446-v57ap', help='OS profile name for OS asset extraction')
+     parser.add_argument('--os-launchd-plist', type=Path, default=None, help='Cached original System/Library/xpc/launchd.plist path')
+     parser.add_argument('--os-bluetoothd', type=Path, default=None, help='Cached original usr/sbin/bluetoothd path')
+@@ -1199,10 +1538,38 @@
+                 new_tex_new = (
+                     '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\n'
+                     ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;\n'
+-                    ' if(fuxiNeedsXr10Remap() && descriptor.format>=552 && descriptor.format<=555)descriptor.format=MTLPixelFormatRGBA16Float;'
++                    ' if(fuxiNeedsXr10Remap() && descriptor.format>=552 && descriptor.format<=555)descriptor.format=MTLPixelFormatRGBA16Float;\n'
++                    ' if((descriptor.type==MTLTextureType2D || descriptor.type==MTLTextureType2DArray) &&\n'
++                    '    (descriptor.format==MTLPixelFormatRGBA8Unorm || descriptor.format==MTLPixelFormatRGBA8Unorm_sRGB ||\n'
++                    '     descriptor.format==MTLPixelFormatBGRA8Unorm || descriptor.format==MTLPixelFormatBGRA8Unorm_sRGB ||\n'
++                    '     descriptor.format==MTLPixelFormatRGBA16Float) &&\n'
++                    '    descriptor.usage!=0 && !(descriptor.usage & MTLTextureUsageRenderTarget) &&\n'
++                    '    !(descriptor.usage & ~(MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView))) {\n'
++                    '  descriptor.usage |= MTLTextureUsageRenderTarget;\n'
++                    ' }'
+                 )
+                 if old_tex_new in updated:
+                     updated = updated.replace(old_tex_new, new_tex_new, 1)
++                old_tex_buf = (
++                    'static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {\n'
++                    ' NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;'
++                )
++                new_tex_buf = (
++                    'static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {\n'
++                    ' NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;\n'
++                    ' if(surface && (descriptor.type==MTLTextureType2D || descriptor.type==MTLTextureType2DArray) &&\n'
++                    '    (descriptor.format==MTLPixelFormatRGBA8Unorm || descriptor.format==MTLPixelFormatRGBA8Unorm_sRGB ||\n'
++                    '     descriptor.format==MTLPixelFormatBGRA8Unorm || descriptor.format==MTLPixelFormatBGRA8Unorm_sRGB ||\n'
++                    '     descriptor.format==MTLPixelFormatRGBA16Float) &&\n'
++                    '    descriptor.usage!=0 && !(descriptor.usage & MTLTextureUsageRenderTarget) &&\n'
++                    '    !(descriptor.usage & ~(MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView))) {\n'
++                    '  descriptor.usage |= MTLTextureUsageRenderTarget;\n'
++                    ' }'
++                )
++                if old_tex_buf in updated:
++                    updated = updated.replace(old_tex_buf, new_tex_buf, 1)
++                else:
++                    raise SystemExit('fuxi gpu addon: NativeBridgeMetalFrontend textureOnBuffer anchor not found')
+                 old_rp_col = '  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,'
+                 new_rp_col = (
+                     '  uint64_t fuxiPf=(uint64_t)a.pixelFormat;\n'
+@@ -1478,6 +1845,10 @@
+                 appleid_cmd += ['--absinthe-relay', args.absinthe_relay]
+             if args.anisetted_bin is not None:
+                 appleid_cmd += ['--anisetted-bin', str(args.anisetted_bin)]
++            if args.sapd_bin is not None:
++                appleid_cmd += ['--sapd-bin', str(args.sapd_bin)]
++            if args.fp_engines_dir is not None:
++                appleid_cmd += ['--fp-engines-dir', str(args.fp_engines_dir)]
+             subprocess.run(appleid_cmd, cwd=device, check=True)
+             appleid_report = json.loads((appleid_dir / 'report.json').read_text())
+             appleid_dirs = []
+@@ -1583,6 +1954,20 @@
+             )
+             system_executables.update(appsync_report.get('system_executables', {}))
+             candidate_addon = appsync_addon
++        if args.sensors_pack is not None:
++            if not args.sensors_pack.is_file():
++                raise SystemExit(f'Missing sensors pack: {args.sensors_pack}')
++            sensors_dir = work / 'sensors'
++            sensors_dir.mkdir(exist_ok=True)
++            shutil.copy2(args.sensors_pack, sensors_dir / 'pack.bin')
++            sensors_addon = work / 'gpuaddon-sensors.bin'
++            subprocess.run(
++                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
++                 str(candidate_addon), str(sensors_addon), 'sensors', str(sensors_dir)],
++                cwd=unixnu,
++                check=True,
++            )
++            candidate_addon = sensors_addon
+         hashes = mod.addon_hashes(
+             candidate_addon, work / 'addon',
+             system_bundles=system_bundles,
